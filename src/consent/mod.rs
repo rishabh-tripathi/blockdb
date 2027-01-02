@@ -107,7 +107,7 @@ impl ConsentEvent {
     /// Whether this event, if it is the latest, currently represents effective consent
     /// — i.e. it is a grant that has not expired as of `now_ms`.
     pub fn is_effective_grant(&self, now_ms: u64) -> bool {
-        self.status == ConsentStatus::Granted && self.expires_at_ms.map_or(true, |e| now_ms < e)
+        self.status == ConsentStatus::Granted && self.expires_at_ms.is_none_or(|e| now_ms < e)
     }
 
     /// Canonical hash over the semantically meaningful fields (excluding the hash itself).

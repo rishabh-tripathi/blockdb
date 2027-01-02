@@ -197,7 +197,7 @@ async fn test_permission_enforced_for_user_creation() {
         Some(&token),
     )
     .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "non-admin must not create users");
+    assert_eq!(status, StatusCode::FORBIDDEN, "non-admin must not create users");
 }
 
 // Keep a direct AuthManager sanity check alongside the HTTP tests.

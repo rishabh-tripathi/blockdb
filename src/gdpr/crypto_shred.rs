@@ -5,10 +5,11 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
+use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +19,24 @@ use crate::error::BlockDBError;
 /// from a KMS/HSM or a secret manager; the same value must be shared by every node.
 #[derive(Clone)]
 pub struct MasterKey([u8; 32]);
+
+impl std::fmt::Debug for MasterKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MasterKey([REDACTED])")
+    }
+}
+
+impl Drop for MasterKey {
+    fn drop(&mut self) {
+        // Best-effort zeroization of key material in memory on drop.
+        for b in &mut self.0 {
+            unsafe {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 impl MasterKey {
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
@@ -40,7 +59,7 @@ impl MasterKey {
     /// Generate a fresh random master key (for tests / single-node bootstrap).
     pub fn generate() -> Self {
         let mut b = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut b);
+        OsRng.fill_bytes(&mut b);
         MasterKey(b)
     }
 
@@ -56,9 +75,9 @@ impl MasterKey {
 
 /// A single wrapped (encrypted) subject data key: `nonce || ciphertext(data_key)`.
 #[derive(Clone, Serialize, Deserialize)]
-struct WrappedKey {
-    nonce: [u8; 12],
-    ct: Vec<u8>,
+pub struct WrappedKey {
+    pub nonce: [u8; 12],
+    pub ct: Vec<u8>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -72,11 +91,13 @@ pub struct SubjectKeyring {
     master: MasterKey,
     path: PathBuf,
     keys: RwLock<HashMap<String, WrappedKey>>,
+    /// Serializes disk persistence so concurrent encrypt/erase calls never race on `.tmp`.
+    persist_lock: Mutex<()>,
 }
 
 fn aead_encrypt(cipher: &Aes256Gcm, plaintext: &[u8]) -> ([u8; 12], Vec<u8>) {
     let mut nonce = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut nonce);
+    OsRng.fill_bytes(&mut nonce);
     let ct = cipher
         .encrypt(Nonce::from_slice(&nonce), plaintext)
         .expect("AES-GCM encryption does not fail for valid key/nonce");
@@ -91,6 +112,7 @@ fn aead_decrypt(cipher: &Aes256Gcm, nonce: &[u8; 12], ct: &[u8]) -> Result<Vec<u
 
 impl SubjectKeyring {
     /// Open (or create) a keyring file under `dir`, wrapping keys with `master`.
+    /// Fails fast on corruption rather than silently resetting to an empty keyring.
     pub fn open(dir: &Path, master: MasterKey) -> Result<Self, BlockDBError> {
         std::fs::create_dir_all(dir)
             .map_err(|e| BlockDBError::StorageError(format!("create keyring dir: {}", e)))?;
@@ -98,8 +120,18 @@ impl SubjectKeyring {
         let keys = if path.exists() {
             let bytes = std::fs::read(&path)
                 .map_err(|e| BlockDBError::StorageError(format!("read keyring: {}", e)))?;
-            let kf: KeyringFile = bincode::deserialize(&bytes).unwrap_or_default();
-            kf.keys
+            if bytes.is_empty() {
+                HashMap::new()
+            } else {
+                let kf: KeyringFile = bincode::deserialize(&bytes).map_err(|e| {
+                    BlockDBError::InvalidData(format!(
+                        "corrupt keyring file '{}': {}",
+                        path.display(),
+                        e
+                    ))
+                })?;
+                kf.keys
+            }
         } else {
             HashMap::new()
         };
@@ -107,27 +139,80 @@ impl SubjectKeyring {
             master,
             path,
             keys: RwLock::new(keys),
+            persist_lock: Mutex::new(()),
         })
     }
 
+    /// Atomically persist the keyring with 0600 permissions, file fsync, rename, and dir fsync.
     fn persist(&self) -> Result<(), BlockDBError> {
+        use std::io::Write;
+        let _guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let kf = KeyringFile {
-            keys: self.keys.read().unwrap().clone(),
+            keys: self.keys.read().unwrap_or_else(|e| e.into_inner()).clone(),
         };
         let bytes = bincode::serialize(&kf)
             .map_err(|e| BlockDBError::StorageError(format!("serialize keyring: {}", e)))?;
         let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, &bytes)
-            .and_then(|_| std::fs::rename(&tmp, &self.path))
-            .map_err(|e| BlockDBError::StorageError(format!("persist keyring: {}", e)))?;
+        {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts
+                .open(&tmp)
+                .map_err(|e| BlockDBError::StorageError(format!("open keyring tmp: {}", e)))?;
+            f.write_all(&bytes)
+                .and_then(|_| f.sync_all())
+                .map_err(|e| BlockDBError::StorageError(format!("write keyring tmp: {}", e)))?;
+        }
+        std::fs::rename(&tmp, &self.path)
+            .map_err(|e| BlockDBError::StorageError(format!("rename keyring: {}", e)))?;
+        if let Some(parent) = self.path.parent() {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(())
     }
 
+    /// Ensure a wrapped key exists for `subject` (creating one if absent) and return it
+    /// so it can be replicated to peers via Raft before encrypting.
+    pub fn ensure_wrapped_key(&self, subject: &str) -> Result<WrappedKey, BlockDBError> {
+        if let Some(existing) = self.keys.read().unwrap_or_else(|e| e.into_inner()).get(subject).cloned() {
+            return Ok(existing);
+        }
+        let wrapped = {
+            let mut map = self.keys.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(subject).cloned() {
+                return Ok(existing);
+            }
+            let mut dk = [0u8; 32];
+            OsRng.fill_bytes(&mut dk);
+            let (nonce, ct) = aead_encrypt(&self.master.cipher(), &dk);
+            let w = WrappedKey { nonce, ct };
+            map.insert(subject.to_string(), w.clone());
+            w
+        };
+        self.persist()?;
+        Ok(wrapped)
+    }
+
+    /// Install a Raft-replicated wrapped key for `subject` on a node's local keyring.
+    pub fn install_wrapped_key(&self, subject: &str, wrapped: WrappedKey) -> Result<(), BlockDBError> {
+        {
+            let mut map = self.keys.write().unwrap_or_else(|e| e.into_inner());
+            map.insert(subject.to_string(), wrapped);
+        }
+        self.persist()
+    }
+
     /// Return the plaintext data key for `subject`, creating and persisting a fresh one
-    /// if none exists. Returns `None` only if the subject was erased... but since we
-    /// create on demand, this always returns a key unless the master key is wrong.
+    /// atomically under the write lock if none exists.
     fn data_key(&self, subject: &str) -> Result<[u8; 32], BlockDBError> {
-        if let Some(wrapped) = self.keys.read().unwrap().get(subject).cloned() {
+        if let Some(wrapped) = self.keys.read().unwrap_or_else(|e| e.into_inner()).get(subject).cloned() {
             let dk = aead_decrypt(&self.master.cipher(), &wrapped.nonce, &wrapped.ct)?;
             let arr: [u8; 32] = dk
                 .as_slice()
@@ -135,21 +220,31 @@ impl SubjectKeyring {
                 .map_err(|_| BlockDBError::InvalidData("corrupt data key".into()))?;
             return Ok(arr);
         }
-        // Create a new random data key, wrap it under the master key, persist.
-        let mut dk = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut dk);
-        let (nonce, ct) = aead_encrypt(&self.master.cipher(), &dk);
-        self.keys
-            .write()
-            .unwrap()
-            .insert(subject.to_string(), WrappedKey { nonce, ct });
+        // Check again under write lock to eliminate concurrent key-creation race.
+        let dk = {
+            let mut map = self.keys.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(wrapped) = map.get(subject).cloned() {
+                drop(map);
+                let dk = aead_decrypt(&self.master.cipher(), &wrapped.nonce, &wrapped.ct)?;
+                let arr: [u8; 32] = dk
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| BlockDBError::InvalidData("corrupt data key".into()))?;
+                return Ok(arr);
+            }
+            let mut dk = [0u8; 32];
+            OsRng.fill_bytes(&mut dk);
+            let (nonce, ct) = aead_encrypt(&self.master.cipher(), &dk);
+            map.insert(subject.to_string(), WrappedKey { nonce, ct });
+            dk
+        };
         self.persist()?;
         Ok(dk)
     }
 
     /// The data key for `subject` only if it still exists (not erased, present on disk).
     fn existing_data_key(&self, subject: &str) -> Result<Option<[u8; 32]>, BlockDBError> {
-        let Some(wrapped) = self.keys.read().unwrap().get(subject).cloned() else {
+        let Some(wrapped) = self.keys.read().unwrap_or_else(|e| e.into_inner()).get(subject).cloned() else {
             return Ok(None);
         };
         let dk = aead_decrypt(&self.master.cipher(), &wrapped.nonce, &wrapped.ct)?;
@@ -188,13 +283,13 @@ impl SubjectKeyring {
 
     /// Whether this subject still has a live key (false after erasure).
     pub fn has_key(&self, subject: &str) -> bool {
-        self.keys.read().unwrap().contains_key(subject)
+        self.keys.read().unwrap_or_else(|e| e.into_inner()).contains_key(subject)
     }
 
     /// Crypto-shred: permanently destroy `subject`'s data key. All ciphertext for the
     /// subject becomes unrecoverable. Returns whether a key was present.
     pub fn erase(&self, subject: &str) -> Result<bool, BlockDBError> {
-        let removed = self.keys.write().unwrap().remove(subject).is_some();
+        let removed = self.keys.write().unwrap_or_else(|e| e.into_inner()).remove(subject).is_some();
         if removed {
             self.persist()?;
         }

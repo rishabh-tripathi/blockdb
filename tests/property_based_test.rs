@@ -70,10 +70,10 @@ proptest! {
 
             // Apply operations and track expected state
             for (key, value) in operations {
-                if !expected_state.contains_key(&key) {
-                    let result = db.put(&key, &value).await;
+                if let std::collections::hash_map::Entry::Vacant(e) = expected_state.entry(key) {
+                    let result = db.put(e.key(), &value).await;
                     if result.is_ok() {
-                        expected_state.insert(key, value);
+                        e.insert(value);
                     }
                 }
             }
@@ -432,15 +432,18 @@ mod deterministic_property_tests {
 
         let mut expected_data = HashMap::new();
         for (key, value) in test_cases {
-            if expected_data.contains_key(&key) {
-                // Should fail - duplicate key
-                let result = db.put(&key, &value).await;
-                assert!(result.is_err());
-            } else {
-                // Should succeed - new key
-                let result = db.put(&key, &value).await;
-                assert!(result.is_ok());
-                expected_data.insert(key, value);
+            match expected_data.entry(key) {
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    // Should fail - duplicate key
+                    let result = db.put(e.key(), &value).await;
+                    assert!(result.is_err());
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    // Should succeed - new key
+                    let result = db.put(e.key(), &value).await;
+                    assert!(result.is_ok());
+                    e.insert(value);
+                }
             }
         }
 

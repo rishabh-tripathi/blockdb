@@ -12,7 +12,7 @@ fn test_cli_basic_operations() {
 
     // Test basic put operation
     let output = Command::new(env!("CARGO_BIN_EXE_blockdb-cli"))
-        .args(&["--data-dir", &data_dir, "put", "test_key", "test_value"])
+        .args(["--data-dir", &data_dir, "put", "test_key", "test_value"])
         .output()
         .expect("Failed to execute CLI command");
 
@@ -22,7 +22,7 @@ fn test_cli_basic_operations() {
 
     // Test basic get operation
     let output = Command::new(env!("CARGO_BIN_EXE_blockdb-cli"))
-        .args(&["--data-dir", &data_dir, "get", "test_key"])
+        .args(["--data-dir", &data_dir, "get", "test_key"])
         .output()
         .expect("Failed to execute CLI command");
 
@@ -32,7 +32,7 @@ fn test_cli_basic_operations() {
 
     // Test stats operation
     let output = Command::new(env!("CARGO_BIN_EXE_blockdb-cli"))
-        .args(&["--data-dir", &data_dir, "stats"])
+        .args(["--data-dir", &data_dir, "stats"])
         .output()
         .expect("Failed to execute CLI command");
 
@@ -42,7 +42,7 @@ fn test_cli_basic_operations() {
 
     // Test verify operation
     let output = Command::new(env!("CARGO_BIN_EXE_blockdb-cli"))
-        .args(&["--data-dir", &data_dir, "verify"])
+        .args(["--data-dir", &data_dir, "verify"])
         .output()
         .expect("Failed to execute CLI command");
 
@@ -62,7 +62,7 @@ fn test_cli_auth_operations() {
 
     // Test user creation
     let output = Command::new(env!("CARGO_BIN_EXE_blockdb-cli"))
-        .args(&[
+        .args([
             "--data-dir", &data_dir,
             "auth", "create-user", "testuser", "testpass123",
             "--permissions", "Read", "Write"
@@ -76,7 +76,7 @@ fn test_cli_auth_operations() {
 
     // Test user login
     let output = Command::new(env!("CARGO_BIN_EXE_blockdb-cli"))
-        .args(&[
+        .args([
             "--data-dir", &data_dir,
             "auth", "login", "testuser", "testpass123"
         ])
@@ -90,7 +90,7 @@ fn test_cli_auth_operations() {
 
     // Test list users
     let output = Command::new(env!("CARGO_BIN_EXE_blockdb-cli"))
-        .args(&[
+        .args([
             "--data-dir", &data_dir,
             "auth", "list-users"
         ])
@@ -103,7 +103,7 @@ fn test_cli_auth_operations() {
 
     // Test permission granting
     let output = Command::new(env!("CARGO_BIN_EXE_blockdb-cli"))
-        .args(&[
+        .args([
             "--data-dir", &data_dir,
             "auth", "grant-permission", "testuser", "Delete"
         ])
@@ -116,7 +116,7 @@ fn test_cli_auth_operations() {
 
     // Test permission revoking
     let output = Command::new(env!("CARGO_BIN_EXE_blockdb-cli"))
-        .args(&[
+        .args([
             "--data-dir", &data_dir,
             "auth", "revoke-permission", "testuser", "Write"
         ])
@@ -135,7 +135,7 @@ fn test_cli_collection_operations() {
 
     // Test collection creation
     let output = Command::new(env!("CARGO_BIN_EXE_blockdb-cli"))
-        .args(&[
+        .args([
             "--data-dir", &data_dir,
             "collection", "create", "test_collection"
         ])
@@ -148,7 +148,7 @@ fn test_cli_collection_operations() {
 
     // Test collection list
     let output = Command::new(env!("CARGO_BIN_EXE_blockdb-cli"))
-        .args(&[
+        .args([
             "--data-dir", &data_dir,
             "collection", "list"
         ])
@@ -164,7 +164,7 @@ fn test_cli_collection_operations() {
 
     // Test putting data into collection
     let output = Command::new(env!("CARGO_BIN_EXE_blockdb-cli"))
-        .args(&[
+        .args([
             "--data-dir", &data_dir,
             "collection", "put", &collection_id, "coll_key", "coll_value"
         ])
@@ -177,7 +177,7 @@ fn test_cli_collection_operations() {
 
     // Test getting data from collection
     let output = Command::new(env!("CARGO_BIN_EXE_blockdb-cli"))
-        .args(&[
+        .args([
             "--data-dir", &data_dir,
             "collection", "get", &collection_id, "coll_key"
         ])
@@ -190,7 +190,7 @@ fn test_cli_collection_operations() {
 
     // Test collection stats
     let output = Command::new(env!("CARGO_BIN_EXE_blockdb-cli"))
-        .args(&[
+        .args([
             "--data-dir", &data_dir,
             "collection", "stats", &collection_id
         ])
@@ -203,7 +203,7 @@ fn test_cli_collection_operations() {
 
     // Test collection verify
     let output = Command::new(env!("CARGO_BIN_EXE_blockdb-cli"))
-        .args(&[
+        .args([
             "--data-dir", &data_dir,
             "collection", "verify", &collection_id
         ])
@@ -222,7 +222,7 @@ fn test_cli_flush_operations() {
 
     // Put some test data
     let output = Command::new(env!("CARGO_BIN_EXE_blockdb-cli"))
-        .args(&["--data-dir", &data_dir, "put", "flush_key", "flush_value"])
+        .args(["--data-dir", &data_dir, "put", "flush_key", "flush_value"])
         .output()
         .expect("Failed to execute CLI command");
 
@@ -230,7 +230,7 @@ fn test_cli_flush_operations() {
 
     // Verify data exists
     let output = Command::new(env!("CARGO_BIN_EXE_blockdb-cli"))
-        .args(&["--data-dir", &data_dir, "get", "flush_key"])
+        .args(["--data-dir", &data_dir, "get", "flush_key"])
         .output()
         .expect("Failed to execute CLI command");
 
@@ -240,7 +240,7 @@ fn test_cli_flush_operations() {
 
     // Test flush with force flag
     let output = Command::new(env!("CARGO_BIN_EXE_blockdb-cli"))
-        .args(&["--data-dir", &data_dir, "flush", "--force"])
+        .args(["--data-dir", &data_dir, "flush", "--force"])
         .output()
         .expect("Failed to execute CLI command");
 
@@ -250,7 +250,7 @@ fn test_cli_flush_operations() {
 
     // Verify data is gone
     let output = Command::new(env!("CARGO_BIN_EXE_blockdb-cli"))
-        .args(&["--data-dir", &data_dir, "get", "flush_key"])
+        .args(["--data-dir", &data_dir, "get", "flush_key"])
         .output()
         .expect("Failed to execute CLI command");
 
@@ -270,7 +270,7 @@ fn test_cli_base64_encoding() {
 
     // Test put with base64 encoding
     let output = Command::new(env!("CARGO_BIN_EXE_blockdb-cli"))
-        .args(&[
+        .args([
             "--data-dir", &data_dir,
             "put", &encoded_key, &encoded_value, "--base64"
         ])
@@ -281,7 +281,7 @@ fn test_cli_base64_encoding() {
 
     // Test get with base64 encoding
     let output = Command::new(env!("CARGO_BIN_EXE_blockdb-cli"))
-        .args(&[
+        .args([
             "--data-dir", &data_dir,
             "get", &encoded_key, "--base64"
         ])
@@ -300,14 +300,14 @@ fn test_cli_error_handling() {
 
     // Test duplicate key error
     let output = Command::new(env!("CARGO_BIN_EXE_blockdb-cli"))
-        .args(&["--data-dir", &data_dir, "put", "dup_key", "value1"])
+        .args(["--data-dir", &data_dir, "put", "dup_key", "value1"])
         .output()
         .expect("Failed to execute CLI command");
 
     assert!(output.status.success());
 
     let output = Command::new(env!("CARGO_BIN_EXE_blockdb-cli"))
-        .args(&["--data-dir", &data_dir, "put", "dup_key", "value2"])
+        .args(["--data-dir", &data_dir, "put", "dup_key", "value2"])
         .output()
         .expect("Failed to execute CLI command");
 
@@ -318,7 +318,7 @@ fn test_cli_error_handling() {
 
     // Test getting non-existent key
     let output = Command::new(env!("CARGO_BIN_EXE_blockdb-cli"))
-        .args(&["--data-dir", &data_dir, "get", "nonexistent"])
+        .args(["--data-dir", &data_dir, "get", "nonexistent"])
         .output()
         .expect("Failed to execute CLI command");
 
@@ -328,7 +328,7 @@ fn test_cli_error_handling() {
 
     // Test invalid auth operation
     let output = Command::new(env!("CARGO_BIN_EXE_blockdb-cli"))
-        .args(&[
+        .args([
             "--data-dir", &data_dir,
             "auth", "login", "nonexistent_user", "wrong_pass"
         ])
@@ -347,7 +347,7 @@ fn test_cli_interactive_mode() {
 
     // Test interactive mode with scripted input
     let mut child = Command::new(env!("CARGO_BIN_EXE_blockdb-cli"))
-        .args(&["--data-dir", &data_dir, "interactive"])
+        .args(["--data-dir", &data_dir, "interactive"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

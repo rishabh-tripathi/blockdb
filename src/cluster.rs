@@ -12,7 +12,6 @@
 //! node's state machine in the same order — so all nodes converge on an identical
 //! view. Writes sent to a follower are transparently forwarded to the leader.
 
-use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,9 +34,10 @@ use crate::storage::BlockDBConfig;
 use crate::transaction::Operation;
 use crate::BlockDBHandle;
 
-/// Applies committed Raft log entries to the local durable BlockDB.
+/// Applies committed Raft log entries to the local durable BlockDB (and optional GDPR keyring).
 struct BlockDBStateMachine {
     db: BlockDBHandle,
+    keyring: Option<Arc<crate::gdpr::SubjectKeyring>>,
 }
 
 #[async_trait]
@@ -45,8 +45,29 @@ impl StateMachine for BlockDBStateMachine {
     async fn apply(&self, entry: &LogEntry) -> Result<(), BlockDBError> {
         match &entry.operation {
             LogOperation::Put { key, value } => self.db.put(key, value).await,
-            // Non-Put operations (transaction markers, membership, no-ops) don't
-            // mutate the key/value store.
+            LogOperation::GdprPutKey {
+                subject,
+                nonce,
+                wrapped_key,
+            } => {
+                if let Some(kr) = &self.keyring {
+                    kr.install_wrapped_key(
+                        subject,
+                        crate::gdpr::crypto_shred::WrappedKey {
+                            nonce: *nonce,
+                            ct: wrapped_key.clone(),
+                        },
+                    )?;
+                }
+                Ok(())
+            }
+            LogOperation::GdprEraseSubject { subject } => {
+                if let Some(kr) = &self.keyring {
+                    kr.erase(subject)?;
+                }
+                Ok(())
+            }
+            // Non-Put operations (membership, no-ops) don't mutate the key/value store.
             _ => Ok(()),
         }
     }
@@ -55,7 +76,7 @@ impl StateMachine for BlockDBStateMachine {
     async fn snapshot(&self) -> Result<Vec<u8>, BlockDBError> {
         let all = self.db.scan_prefix(b"").await?;
         bincode::serialize(&all)
-            .map_err(|e| BlockDBError::SerializationError(e))
+            .map_err(BlockDBError::SerializationError)
     }
 
     /// Install a received snapshot by applying every key/value. The store is
@@ -66,7 +87,7 @@ impl StateMachine for BlockDBStateMachine {
             return Ok(());
         }
         let pairs: Vec<(Vec<u8>, Vec<u8>)> = bincode::deserialize(data)
-            .map_err(|e| BlockDBError::SerializationError(e))?;
+            .map_err(BlockDBError::SerializationError)?;
         for (k, v) in pairs {
             match self.db.put(&k, &v).await {
                 Ok(()) => {}
@@ -147,6 +168,9 @@ pub struct ClusterSecurity {
     /// production: the cluster secret and API token travel in request headers and
     /// would otherwise be sent in plaintext.
     pub tls: Option<TlsConfig>,
+    /// Optional 256-bit master key for cluster-wide GDPR crypto-shredding of consent
+    /// records (`BLOCKDB_MASTER_KEY`, base64-encoded). Must be identical across nodes.
+    pub master_key: Option<crate::gdpr::MasterKey>,
 }
 
 /// Paths to the PEM-encoded server certificate chain and private key for TLS.
@@ -157,8 +181,8 @@ pub struct TlsConfig {
 }
 
 impl ClusterSecurity {
-    /// Build from environment: `BLOCKDB_CLUSTER_SECRET`, `BLOCKDB_API_TOKEN`.
-    /// An empty or unset variable leaves that endpoint open.
+    /// Build from environment: `BLOCKDB_CLUSTER_SECRET`, `BLOCKDB_API_TOKEN`,
+    /// `BLOCKDB_TLS_CERT`/`BLOCKDB_TLS_KEY`, and `BLOCKDB_MASTER_KEY`.
     pub fn from_env() -> Self {
         fn non_empty(var: &str) -> Option<String> {
             std::env::var(var).ok().filter(|s| !s.is_empty())
@@ -167,25 +191,42 @@ impl ClusterSecurity {
             (Some(cert_path), Some(key_path)) => Some(TlsConfig { cert_path, key_path }),
             _ => None,
         };
+        let master_key = non_empty("BLOCKDB_MASTER_KEY")
+            .and_then(|raw| crate::gdpr::MasterKey::from_base64(&raw).ok());
         ClusterSecurity {
             cluster_secret: non_empty("BLOCKDB_CLUSTER_SECRET"),
             api_token: non_empty("BLOCKDB_API_TOKEN"),
             tls,
+            master_key,
         }
     }
 }
 
-/// Constant-time byte comparison, so secret checks don't leak length/content via
-/// timing. Returns true only when both slices are equal.
+/// Constant-time byte comparison (no early exit on length mismatch).
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+    crate::auth::CryptoUtils::constant_time_eq(a, b)
+}
+
+const MAX_CLIENT_BODY_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+const MAX_RAFT_BODY_BYTES: usize = 64 * 1024 * 1024;   // 64 MiB
+const MAX_CONCURRENT_TLS_CONNS: usize = 256;
+
+/// Read an HTTP body incrementally while enforcing `limit` bytes before buffering.
+async fn read_bounded_body(req: Request<Body>, limit: usize) -> Result<Vec<u8>, BlockDBError> {
+    use hyper::body::HttpBody;
+    let mut body = req.into_body();
+    let mut buf = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.map_err(|e| BlockDBError::ApiError(format!("read body failed: {}", e)))?;
+        if buf.len().saturating_add(chunk.len()) > limit {
+            return Err(BlockDBError::InvalidData(format!(
+                "request body exceeds {} bytes",
+                limit
+            )));
+        }
+        buf.extend_from_slice(&chunk);
     }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    Ok(buf)
 }
 
 /// Operational counters exposed on `/metrics`.
@@ -204,17 +245,18 @@ struct ClusterMetrics {
 pub struct ClusterNode {
     node_id: NodeId,
     address: NodeAddress,
-    peers: HashMap<NodeId, NodeAddress>,
     storage: BlockDBHandle,
     raft: Arc<RaftNode>,
     forward_timeout: Duration,
     security: ClusterSecurity,
     metrics: Arc<ClusterMetrics>,
     start_time: Instant,
-    /// Pooled HTTP client reused for leader-forwarding (reads and writes).
-    http: Client<hyper::client::HttpConnector>,
+    /// Pooled HTTP/HTTPS client reused for leader-forwarding (reads and writes).
+    http: Client<hyper_rustls::HttpsConnector<hyper::client::HttpConnector>>,
     /// Tamper-evident audit log for membership and other security events.
     audit: Option<Arc<crate::audit::AuditLog>>,
+    /// Optional per-subject crypto-shredding keyring for GDPR consent records.
+    keyring: Option<Arc<crate::gdpr::SubjectKeyring>>,
 }
 
 impl ClusterNode {
@@ -237,17 +279,35 @@ impl ClusterNode {
     ) -> Result<Arc<Self>, BlockDBError> {
         let data_dir = std::path::PathBuf::from(storage_config.data_dir.clone());
         let storage = BlockDBHandle::new(storage_config)?;
-        let state_machine = Arc::new(BlockDBStateMachine { db: storage.clone() });
+        let keyring = match &security.master_key {
+            Some(mk) => Some(Arc::new(crate::gdpr::SubjectKeyring::open(
+                &data_dir.join("gdpr"),
+                mk.clone(),
+            )?)),
+            None => None,
+        };
+        let state_machine = Arc::new(BlockDBStateMachine {
+            db: storage.clone(),
+            keyring: keyring.clone(),
+        });
+
+        // When TLS is enabled on the cluster, configure outbound Raft RPCs and leader
+        // forwarding to speak HTTPS, trusting the cluster CA/certificate.
+        let tls_client_cfg = match &security.tls {
+            Some(tls) => Some(load_client_tls_config(tls)?),
+            None => None,
+        };
+
         // The transport signs outbound Raft RPCs with the same shared secret the
         // server requires on inbound ones.
-        let transport = Arc::new(HttpRaftTransport::with_secret(
+        let transport = Arc::new(HttpRaftTransport::with_secret_and_tls(
             Duration::from_millis(500),
             security.cluster_secret.clone(),
+            tls_client_cfg.clone(),
         ));
 
         let node_id = cluster_config.node_id.clone();
         let address = cluster_config.address.clone();
-        let peers = cluster_config.peers.clone();
 
         // Durably persist the Raft log + hard state under <data_dir>/raft so a
         // restarted node recovers its term, vote, and committed log.
@@ -261,25 +321,30 @@ impl ClusterNode {
         Ok(Arc::new(ClusterNode {
             node_id,
             address,
-            peers,
             storage,
             raft,
             forward_timeout: Duration::from_secs(5),
             security,
             metrics: Arc::new(ClusterMetrics::default()),
             start_time: Instant::now(),
-            http: Client::builder()
-                .pool_idle_timeout(Duration::from_secs(30))
-                .pool_max_idle_per_host(8)
-                .build_http(),
+            http: crate::consensus::transport::build_cluster_http_client(tls_client_cfg),
             audit: crate::audit::AuditLog::open(&data_dir.join("audit"))
                 .map(Arc::new)
                 .ok(),
+            keyring,
         }))
     }
 
+    fn peer_scheme(&self) -> &'static str {
+        if self.security.tls.is_some() {
+            "https"
+        } else {
+            "http"
+        }
+    }
+
     /// Start consensus and the cluster HTTP server. Returns once the server is bound;
-    /// the server runs until `shutdown` resolves.
+    /// the server runs until `shutdown` resolves, then cleanly stops Raft.
     pub async fn start<F>(self: &Arc<Self>, shutdown: F) -> Result<(), BlockDBError>
     where
         F: std::future::Future<Output = ()> + Send + 'static,
@@ -290,32 +355,33 @@ impl ClusterNode {
             .parse()
             .map_err(|e| BlockDBError::ApiError(format!("invalid cluster address: {}", e)))?;
 
-        if let Some(tls) = self.security.tls.clone() {
-            return self.serve_tls(addr, tls, shutdown).await;
-        }
+        let res = if let Some(tls) = self.security.tls.clone() {
+            self.serve_tls(addr, tls, shutdown).await
+        } else {
+            let node = self.clone();
+            let make_svc = make_service_fn(move |_conn| {
+                let node = node.clone();
+                async move {
+                    Ok::<_, Infallible>(service_fn(move |req| {
+                        let node = node.clone();
+                        async move { Ok::<_, Infallible>(node.handle(req).await) }
+                    }))
+                }
+            });
 
-        let node = self.clone();
-        let make_svc = make_service_fn(move |_conn| {
-            let node = node.clone();
-            async move {
-                Ok::<_, Infallible>(service_fn(move |req| {
-                    let node = node.clone();
-                    async move { Ok::<_, Infallible>(node.handle(req).await) }
-                }))
-            }
-        });
+            info!(node = %self.node_id.0, %addr, "cluster node listening (plaintext)");
+            Server::bind(&addr)
+                .serve(make_svc)
+                .with_graceful_shutdown(shutdown)
+                .await
+                .map_err(|e| BlockDBError::ApiError(format!("cluster server error: {}", e)))
+        };
 
-        info!(node = %self.node_id.0, %addr, "cluster node listening (plaintext)");
-        Server::bind(&addr)
-            .serve(make_svc)
-            .with_graceful_shutdown(shutdown)
-            .await
-            .map_err(|e| BlockDBError::ApiError(format!("cluster server error: {}", e)))?;
-        Ok(())
+        self.raft.stop().await;
+        res
     }
 
-    /// Serve the cluster HTTP surface over TLS. Accepts connections until `shutdown`
-    /// resolves; each accepted connection is handled on its own task.
+    /// Serve the cluster HTTP surface over TLS with bounded concurrency and handshake timeouts.
     async fn serve_tls<F>(
         self: &Arc<Self>,
         addr: SocketAddr,
@@ -330,6 +396,7 @@ impl ClusterNode {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .map_err(|e| BlockDBError::ApiError(format!("cluster TLS bind failed: {}", e)))?;
+        let conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TLS_CONNS));
 
         info!(node = %self.node_id.0, %addr, "cluster node listening (TLS)");
         tokio::pin!(shutdown);
@@ -344,13 +411,30 @@ impl ClusterNode {
                             continue;
                         }
                     };
+                    let permit = match conn_limit.clone().try_acquire_owned() {
+                        Ok(p) => p,
+                        Err(_) => {
+                            warn!("cluster TLS connection limit reached; dropping connection");
+                            continue;
+                        }
+                    };
                     let acceptor = acceptor.clone();
                     let node = self.clone();
                     tokio::spawn(async move {
-                        let tls_stream = match acceptor.accept(stream).await {
-                            Ok(s) => s,
-                            Err(e) => {
+                        let _permit = permit;
+                        let tls_stream = match tokio::time::timeout(
+                            Duration::from_secs(10),
+                            acceptor.accept(stream),
+                        )
+                        .await
+                        {
+                            Ok(Ok(s)) => s,
+                            Ok(Err(e)) => {
                                 warn!("cluster TLS handshake failed: {}", e);
+                                return;
+                            }
+                            Err(_) => {
+                                warn!("cluster TLS handshake timed out");
                                 return;
                             }
                         };
@@ -382,7 +466,7 @@ impl ClusterNode {
             return self.raft.propose(op).await;
         }
 
-        // Not the leader: forward to whoever is.
+        // Not the leader: forward to whoever is (using live dynamic membership).
         let leader = self
             .raft
             .get_leader()
@@ -390,14 +474,13 @@ impl ClusterNode {
             .ok_or_else(|| BlockDBError::ConsensusError("no leader elected yet".to_string()))?;
 
         if leader == self.node_id {
-            // We think we're the leader per get_leader but is_leader said no — racey
-            // transition; ask the caller to retry.
             return Err(BlockDBError::ConsensusError(
                 "leadership in transition, retry".to_string(),
             ));
         }
 
-        let leader_addr = self.peers.get(&leader).ok_or_else(|| {
+        let peers = self.raft.active_peers().await;
+        let leader_addr = peers.get(&leader).ok_or_else(|| {
             BlockDBError::ConsensusError(format!("unknown address for leader {}", leader.0))
         })?;
 
@@ -431,7 +514,8 @@ impl ClusterNode {
                 "leadership in transition, retry".to_string(),
             ));
         }
-        let leader_addr = self.peers.get(&leader).ok_or_else(|| {
+        let peers = self.raft.active_peers().await;
+        let leader_addr = peers.get(&leader).ok_or_else(|| {
             BlockDBError::ConsensusError(format!("unknown address for leader {}", leader.0))
         })?;
         self.forward_read(leader_addr, key).await
@@ -479,6 +563,13 @@ impl ClusterNode {
             .await
     }
 
+    fn consent_store(&self) -> ConsentStore {
+        match &self.keyring {
+            Some(kr) => ConsentStore::with_keyring(self.storage.clone(), kr.clone()),
+            None => ConsentStore::new(self.storage.clone()),
+        }
+    }
+
     async fn record_consent(
         &self,
         subject_id: &str,
@@ -487,10 +578,54 @@ impl ClusterNode {
         metadata: std::collections::BTreeMap<String, String>,
         expires_at_ms: Option<u64>,
     ) -> Result<ConsentEvent, BlockDBError> {
-        let (key, value, event) =
+        let (key, plain_value, event) =
             ConsentStore::prepare_event(subject_id, purpose, status, metadata, expires_at_ms)?;
-        self.put(key.as_bytes(), &value).await?;
+
+        // When cluster-wide GDPR crypto-shredding is enabled, ensure a wrapped key exists
+        // and replicate it via Raft so every node can decrypt the subject's events.
+        let stored_value = if let Some(kr) = &self.keyring {
+            if !kr.has_key(subject_id) {
+                let wrapped = kr.ensure_wrapped_key(subject_id)?;
+                if self.raft.is_leader().await {
+                    self.raft
+                        .propose_log_op(LogOperation::GdprPutKey {
+                            subject: subject_id.to_string(),
+                            nonce: wrapped.nonce,
+                            wrapped_key: wrapped.ct,
+                        })
+                        .await?;
+                }
+            }
+            self.consent_store().encode_value(subject_id, &event)?
+        } else {
+            plain_value
+        };
+
+        self.put(key.as_bytes(), &stored_value).await?;
         Ok(event)
+    }
+
+    /// Cluster-wide GDPR right-to-erasure (crypto-shredding): destroys `subject_id`'s
+    /// per-subject data key across every node via Raft so all ciphertext for the subject
+    /// becomes permanently unreadable. Leader-only (call on leader).
+    pub async fn consent_erase(&self, subject_id: &str) -> Result<bool, BlockDBError> {
+        let had_key = match &self.keyring {
+            Some(kr) => kr.has_key(subject_id),
+            None => {
+                return Err(BlockDBError::ApiError(
+                    "GDPR crypto-shredding is not enabled (set BLOCKDB_MASTER_KEY)".to_string(),
+                ));
+            }
+        };
+        let res = self
+            .raft
+            .propose_log_op(LogOperation::GdprEraseSubject {
+                subject: subject_id.to_string(),
+            })
+            .await;
+        self.audit_membership("gdpr.erase", subject_id, "", &res);
+        res?;
+        Ok(had_key)
     }
 
     /// Export a subject's full consent record (GDPR subject-access request).
@@ -498,9 +633,7 @@ impl ClusterNode {
         &self,
         subject_id: &str,
     ) -> Result<crate::consent::SubjectExport, BlockDBError> {
-        ConsentStore::new(self.storage.clone())
-            .export_subject(subject_id)
-            .await
+        self.consent_store().export_subject(subject_id).await
     }
 
     /// Current consent state for a (subject, purpose), read from the local store.
@@ -509,9 +642,7 @@ impl ClusterNode {
         subject_id: &str,
         purpose: &str,
     ) -> Result<Option<ConsentState>, BlockDBError> {
-        ConsentStore::new(self.storage.clone())
-            .status(subject_id, purpose)
-            .await
+        self.consent_store().status(subject_id, purpose).await
     }
 
     /// Full immutable consent history for a (subject, purpose).
@@ -520,9 +651,7 @@ impl ClusterNode {
         subject_id: &str,
         purpose: &str,
     ) -> Result<Vec<ConsentEvent>, BlockDBError> {
-        ConsentStore::new(self.storage.clone())
-            .history(subject_id, purpose)
-            .await
+        self.consent_store().history(subject_id, purpose).await
     }
 
     /// Latest consent state per purpose for a subject.
@@ -530,9 +659,7 @@ impl ClusterNode {
         &self,
         subject_id: &str,
     ) -> Result<Vec<ConsentState>, BlockDBError> {
-        ConsentStore::new(self.storage.clone())
-            .list_for_subject(subject_id)
-            .await
+        self.consent_store().list_for_subject(subject_id).await
     }
 
     /// Prefix scan over the local store (for the general single-write KV use case).
@@ -595,7 +722,12 @@ impl ClusterNode {
         .map_err(|e| BlockDBError::InvalidData(e.to_string()))?;
 
         self.metrics.forwarded_writes_total.fetch_add(1, Ordering::Relaxed);
-        let uri = format!("{}/kv", leader_addr.to_url());
+        let uri = format!(
+            "{}://{}:{}/kv",
+            self.peer_scheme(),
+            leader_addr.host,
+            leader_addr.port
+        );
         let mut builder = Request::post(&uri).header("content-type", "application/json");
         if let Some(token) = &self.security.api_token {
             builder = builder.header(hyper::header::AUTHORIZATION, format!("Bearer {}", token));
@@ -631,8 +763,10 @@ impl ClusterNode {
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, BlockDBError> {
         let uri = format!(
-            "{}/kv?key={}&linearizable=true",
-            leader_addr.to_url(),
+            "{}://{}:{}/kv?key={}&linearizable=true",
+            self.peer_scheme(),
+            leader_addr.host,
+            leader_addr.port,
             urlencode(&String::from_utf8_lossy(key))
         );
         let mut builder = Request::get(&uri);
@@ -674,9 +808,9 @@ impl ClusterNode {
 
         self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
 
-        // Authenticate before doing any work. `/status`, `/health` and `/metrics` are
-        // left open so load balancers and scrapers can probe without a credential.
-        // Client data paths (`/kv`, `/consent/*`) require the API token.
+        // Authenticate before doing any work. `/status`, `/health`, `/healthz`, `/readyz`
+        // and `/metrics` are left open so load balancers and scrapers can probe without a
+        // credential. Client data paths (`/kv`, `/consent/*`) require the API token.
         let is_client_path = path == "/kv" || path.starts_with("/kv/") || path.starts_with("/consent");
         let is_admin_path = path.starts_with("/cluster/");
         let auth = match (&method, path.as_str()) {
@@ -699,6 +833,7 @@ impl ClusterNode {
                 (&Method::GET, "/kv/scan") => self.handle_scan(&query).await,
                 (&Method::POST, "/consent/grant") => self.handle_consent_write(req, true).await,
                 (&Method::POST, "/consent/withdraw") => self.handle_consent_write(req, false).await,
+                (&Method::POST, "/consent/erase") => self.handle_consent_erase(req).await,
                 (&Method::GET, "/consent/status") => self.handle_consent_status(&query).await,
                 (&Method::GET, "/consent/history") => self.handle_consent_history(&query).await,
                 (&Method::GET, "/consent/list") => self.handle_consent_list(&query).await,
@@ -706,7 +841,15 @@ impl ClusterNode {
                 (&Method::POST, "/cluster/add-node") => self.handle_add_node(req).await,
                 (&Method::POST, "/cluster/remove-node") => self.handle_remove_node(req).await,
                 (&Method::GET, "/status") => self.handle_status().await,
-                (&Method::GET, "/health") => self.handle_health().await,
+                (&Method::GET, "/healthz") => Ok(json(
+                    StatusCode::OK,
+                    &serde_json::json!({
+                        "status": "alive",
+                        "node_id": self.node_id.0,
+                        "uptime_secs": self.start_time.elapsed().as_secs(),
+                    }),
+                )),
+                (&Method::GET, "/health") | (&Method::GET, "/readyz") => self.handle_health().await,
                 (&Method::GET, "/metrics") => Ok(self.handle_metrics().await),
                 _ => Ok(json(StatusCode::NOT_FOUND, &serde_json::json!({"error": "not found"}))),
             },
@@ -720,7 +863,12 @@ impl ClusterNode {
                 BlockDBError::ConsensusError(_) => StatusCode::SERVICE_UNAVAILABLE,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
-            json(status, &serde_json::json!({"success": false, "error": e.to_string()}))
+            if status == StatusCode::INTERNAL_SERVER_ERROR {
+                warn!(error = %e, "cluster request failed");
+                json(status, &serde_json::json!({"success": false, "error": "internal server error"}))
+            } else {
+                json(status, &serde_json::json!({"success": false, "error": e.to_string()}))
+            }
         })
     }
 
@@ -766,9 +914,7 @@ impl ClusterNode {
     }
 
     async fn handle_raft_message(&self, req: Request<Body>) -> Result<Response<Body>, BlockDBError> {
-        let bytes = hyper::body::to_bytes(req.into_body())
-            .await
-            .map_err(|e| BlockDBError::ApiError(e.to_string()))?;
+        let bytes = read_bounded_body(req, MAX_RAFT_BODY_BYTES).await?;
         let envelope: RaftEnvelope = serde_json::from_slice(&bytes)
             .map_err(|e| BlockDBError::InvalidData(format!("bad raft envelope: {}", e)))?;
         self.metrics.raft_messages_total.fetch_add(1, Ordering::Relaxed);
@@ -777,9 +923,7 @@ impl ClusterNode {
     }
 
     async fn handle_kv_write(&self, req: Request<Body>) -> Result<Response<Body>, BlockDBError> {
-        let bytes = hyper::body::to_bytes(req.into_body())
-            .await
-            .map_err(|e| BlockDBError::ApiError(e.to_string()))?;
+        let bytes = read_bounded_body(req, MAX_CLIENT_BODY_BYTES).await?;
         let write: KvWriteRequest = serde_json::from_slice(&bytes)
             .map_err(|e| BlockDBError::InvalidData(format!("bad write request: {}", e)))?;
 
@@ -829,6 +973,18 @@ impl ClusterNode {
             .and_then(|l| l.parse::<usize>().ok())
             .unwrap_or(1000)
             .min(10_000);
+        let linearizable = query
+            .split('&')
+            .any(|p| p == "linearizable=true" || p == "linearizable=1");
+        if linearizable {
+            if self.raft.is_leader().await {
+                self.raft.linearizable_barrier().await?;
+            } else {
+                return Err(BlockDBError::ConsensusError(
+                    "not leader: linearizable scan must target the leader".to_string(),
+                ));
+            }
+        }
         self.metrics.kv_reads_total.fetch_add(1, Ordering::Relaxed);
         let mut entries = self.scan_prefix(prefix.as_bytes()).await?;
         entries.truncate(limit);
@@ -849,9 +1005,7 @@ impl ClusterNode {
         req: Request<Body>,
         grant: bool,
     ) -> Result<Response<Body>, BlockDBError> {
-        let bytes = hyper::body::to_bytes(req.into_body())
-            .await
-            .map_err(|e| BlockDBError::ApiError(e.to_string()))?;
+        let bytes = read_bounded_body(req, MAX_CLIENT_BODY_BYTES).await?;
         let r: ConsentWriteRequest = serde_json::from_slice(&bytes)
             .map_err(|e| BlockDBError::InvalidData(format!("bad consent request: {}", e)))?;
         let metadata = r.metadata.unwrap_or_default();
@@ -897,9 +1051,7 @@ impl ClusterNode {
     }
 
     async fn handle_add_node(&self, req: Request<Body>) -> Result<Response<Body>, BlockDBError> {
-        let bytes = hyper::body::to_bytes(req.into_body())
-            .await
-            .map_err(|e| BlockDBError::ApiError(e.to_string()))?;
+        let bytes = read_bounded_body(req, MAX_CLIENT_BODY_BYTES).await?;
         let r: AddNodeRequest = serde_json::from_slice(&bytes)
             .map_err(|e| BlockDBError::InvalidData(format!("bad add-node request: {}", e)))?;
         self.add_node(&r.node_id, &r.host, r.port).await?;
@@ -907,9 +1059,7 @@ impl ClusterNode {
     }
 
     async fn handle_remove_node(&self, req: Request<Body>) -> Result<Response<Body>, BlockDBError> {
-        let bytes = hyper::body::to_bytes(req.into_body())
-            .await
-            .map_err(|e| BlockDBError::ApiError(e.to_string()))?;
+        let bytes = read_bounded_body(req, MAX_CLIENT_BODY_BYTES).await?;
         let r: RemoveNodeRequest = serde_json::from_slice(&bytes)
             .map_err(|e| BlockDBError::InvalidData(format!("bad remove-node request: {}", e)))?;
         self.remove_node(&r.node_id).await?;
@@ -923,23 +1073,39 @@ impl ClusterNode {
         Ok(json(StatusCode::OK, &serde_json::json!({"success": true, "export": export})))
     }
 
+    async fn handle_consent_erase(&self, req: Request<Body>) -> Result<Response<Body>, BlockDBError> {
+        #[derive(Deserialize)]
+        struct EraseReq {
+            subject_id: String,
+        }
+        let bytes = read_bounded_body(req, MAX_CLIENT_BODY_BYTES).await?;
+        let r: EraseReq = serde_json::from_slice(&bytes)
+            .map_err(|e| BlockDBError::InvalidData(format!("bad erase request: {}", e)))?;
+        let erased = self.consent_erase(&r.subject_id).await?;
+        Ok(json(
+            StatusCode::OK,
+            &serde_json::json!({"success": true, "subject_id": r.subject_id, "erased": erased}),
+        ))
+    }
+
     async fn handle_status(&self) -> Result<Response<Body>, BlockDBError> {
         let is_leader = self.raft.is_leader().await;
         let leader_id = self.raft.get_leader().await.map(|n| n.0);
+        let cluster_size = self.raft.active_peers().await.len() + 1;
         Ok(json(
             StatusCode::OK,
             &ClusterStatus {
                 node_id: self.node_id.0.clone(),
                 is_leader,
                 leader_id,
-                cluster_size: self.peers.len() + 1,
+                cluster_size,
             },
         ))
     }
 
-    /// Liveness/readiness probe. Reports healthy when the local store passes its
-    /// integrity check and the node currently knows a leader (i.e. the cluster can
-    /// make progress). Open (no auth) so load balancers can probe it.
+    /// Readiness probe (`/health` and `/readyz`). Reports ready when the local store
+    /// passes its integrity check and the node currently knows a leader. For liveness
+    /// (which must not kill pods during leader election), use `/healthz`.
     async fn handle_health(&self) -> Result<Response<Body>, BlockDBError> {
         let integrity_ok = self.storage.verify_integrity().await.unwrap_or(false);
         let leader = self.raft.get_leader().await;
@@ -966,6 +1132,7 @@ impl ClusterNode {
         let m = &self.metrics;
         let is_leader = if self.raft.is_leader().await { 1 } else { 0 };
         let has_leader = if self.raft.get_leader().await.is_some() { 1 } else { 0 };
+        let cluster_size = (self.raft.active_peers().await.len() + 1) as u64;
 
         let mut out = String::new();
         let mut counter = |name: &str, help: &str, value: u64| {
@@ -994,7 +1161,7 @@ impl ClusterNode {
         };
         gauge("blockdb_cluster_is_leader", "1 if this node is the Raft leader", is_leader);
         gauge("blockdb_cluster_has_leader", "1 if a leader is currently known", has_leader);
-        gauge("blockdb_cluster_size", "Configured cluster size", (self.peers.len() + 1) as u64);
+        gauge("blockdb_cluster_size", "Active cluster size", cluster_size);
         gauge("blockdb_cluster_uptime_seconds", "Node uptime", self.start_time.elapsed().as_secs());
 
         Response::builder()
@@ -1003,6 +1170,39 @@ impl ClusterNode {
             .body(Body::from(out))
             .unwrap_or_else(|_| Response::new(Body::empty()))
     }
+}
+
+/// Build a rustls `ClientConfig` for outbound inter-node HTTPS (Raft RPCs + leader
+/// forwarding). Trusts any CA specified via `BLOCKDB_TLS_CA` (falling back to the
+/// node's own `tls.cert_path` so self-signed cluster certs work out of the box).
+fn load_client_tls_config(
+    tls: &TlsConfig,
+) -> Result<tokio_rustls::rustls::ClientConfig, BlockDBError> {
+    use std::io::BufReader;
+    use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+
+    let mut roots = RootCertStore::empty();
+    let ca_path = std::env::var("BLOCKDB_TLS_CA")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| tls.cert_path.clone());
+    let ca_file = std::fs::File::open(&ca_path).map_err(|e| {
+        BlockDBError::ApiError(format!("cannot open TLS CA/cert {}: {}", ca_path, e))
+    })?;
+    let certs = rustls_pemfile::certs(&mut BufReader::new(ca_file))
+        .map_err(|e| BlockDBError::ApiError(format!("bad TLS CA/cert PEM: {}", e)))?;
+    let (added, _) = roots.add_parsable_certificates(&certs);
+    if added == 0 {
+        return Err(BlockDBError::ApiError(format!(
+            "no valid CA certificates found in {}",
+            ca_path
+        )));
+    }
+
+    Ok(ClientConfig::builder()
+        .with_safe_defaults()
+        .with_root_certificates(roots)
+        .with_no_client_auth())
 }
 
 /// Load a rustls `ServerConfig` from PEM cert-chain and private-key files.

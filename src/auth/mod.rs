@@ -6,14 +6,12 @@ pub mod crypto;
 pub mod permissions;
 pub mod identity;
 pub mod auth_manager;
-pub mod distributed_auth;
 pub mod simple_tests;
 
 pub use crypto::*;
 pub use permissions::*;
 pub use identity::*;
 pub use auth_manager::*;
-pub use distributed_auth::*;
 
 pub type UserId = String;
 pub type SessionId = String;

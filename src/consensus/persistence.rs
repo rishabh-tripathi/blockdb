@@ -57,7 +57,12 @@ impl SnapshotStore {
             if buf.is_empty() {
                 SnapshotMeta::default()
             } else {
-                bincode::deserialize(&buf).unwrap_or_default()
+                bincode::deserialize(&buf).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("corrupt raft snapshot metadata at {}: {}", path.display(), e),
+                    )
+                })?
             }
         } else {
             SnapshotMeta::default()
@@ -106,7 +111,12 @@ impl HardStateStore {
             if buf.is_empty() {
                 HardState::default()
             } else {
-                bincode::deserialize(&buf).unwrap_or_default()
+                bincode::deserialize(&buf).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("corrupt raft hard state at {}: {}", path.display(), e),
+                    )
+                })?
             }
         } else {
             HardState::default()
@@ -142,14 +152,13 @@ impl HardStateStore {
 /// Append-only, CRC-framed persistence for the Raft log.
 ///
 /// Frame layout per entry: `[len: u32 BE][crc32: u32 BE][bincode(LogEntry)]`. A torn
-/// tail frame (crash mid-append) is detected by length/CRC and dropped on load, so
-/// recovery stops cleanly at the last intact entry. Conflicting-entry truncation
-/// (Raft §5.3) rewrites the file with the surviving prefix.
+/// tail frame (crash mid-append) is detected by length/CRC, dropped on load, and
+/// truncated from disk so subsequent appends never land after corrupt bytes.
+/// Conflicting-entry truncation (Raft §5.3) atomically rewrites the file via temp + rename.
 #[derive(Debug)]
 pub struct LogStore {
-    /// Retained for diagnostics/error context; I/O goes through `file`.
-    #[allow(dead_code)]
     path: PathBuf,
+    tmp_path: PathBuf,
     file: File,
 }
 
@@ -158,18 +167,26 @@ impl LogStore {
     pub fn open(dir: &Path) -> Result<(Self, Vec<LogEntry>), Box<dyn std::error::Error>> {
         std::fs::create_dir_all(dir)?;
         let path = dir.join("log.bin");
-        let entries = Self::read_all(&path)?;
+        let tmp_path = dir.join("log.bin.tmp");
+        let (entries, valid_len) = Self::read_all(&path)?;
         let file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
+            .truncate(false)
             .open(&path)?;
-        Ok((LogStore { path, file }, entries))
+        let actual_len = file.metadata()?.len();
+        if valid_len < actual_len {
+            // Truncate torn tail bytes so future appends land cleanly at the valid boundary.
+            file.set_len(valid_len)?;
+            file.sync_all()?;
+        }
+        Ok((LogStore { path, tmp_path, file }, entries))
     }
 
-    fn read_all(path: &Path) -> Result<Vec<LogEntry>, Box<dyn std::error::Error>> {
+    fn read_all(path: &Path) -> Result<(Vec<LogEntry>, u64), Box<dyn std::error::Error>> {
         if !path.exists() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         let f = File::open(path)?;
         let file_len = f.metadata()?.len();
@@ -202,7 +219,7 @@ impl LogStore {
             }
             pos += 8 + len as u64;
         }
-        Ok(entries)
+        Ok((entries, pos))
     }
 
     /// Durably append one entry to the end of the log.
@@ -213,23 +230,40 @@ impl LogStore {
         self.file.write_all(&(payload.len() as u32).to_be_bytes())?;
         self.file.write_all(&crc.to_be_bytes())?;
         self.file.write_all(&payload)?;
-        self.file.sync_data()?;
+        self.file.sync_all()?;
         Ok(())
     }
 
-    /// Rewrite the whole log with exactly `entries` (used after conflict truncation or
-    /// snapshot compaction). Durable via truncate + append + fsync.
+    /// Atomically rewrite the whole log with exactly `entries` (used after conflict
+    /// truncation or snapshot compaction): temp file -> fsync -> rename -> dir fsync.
     pub fn rewrite(&mut self, entries: &[LogEntry]) -> Result<(), Box<dyn std::error::Error>> {
-        self.file.set_len(0)?;
-        self.file.seek(SeekFrom::Start(0))?;
-        for entry in entries {
-            let payload = bincode::serialize(entry)?;
-            let crc = crc32(&payload);
-            self.file.write_all(&(payload.len() as u32).to_be_bytes())?;
-            self.file.write_all(&crc.to_be_bytes())?;
-            self.file.write_all(&payload)?;
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&self.tmp_path)?;
+            for entry in entries {
+                let payload = bincode::serialize(entry)?;
+                let crc = crc32(&payload);
+                f.write_all(&(payload.len() as u32).to_be_bytes())?;
+                f.write_all(&crc.to_be_bytes())?;
+                f.write_all(&payload)?;
+            }
+            f.sync_all()?;
         }
-        self.file.sync_all()?;
+        std::fs::rename(&self.tmp_path, &self.path)?;
+        if let Some(parent) = self.path.parent() {
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        self.file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&self.path)?;
         Ok(())
     }
 }

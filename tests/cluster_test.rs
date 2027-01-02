@@ -33,7 +33,7 @@ async fn spawn_cluster_secure(size: usize, security: ClusterSecurity) -> Cluster
     let mut nodes = Vec::new();
     let mut dirs = Vec::new();
     let mut ports = Vec::new();
-    for i in 0..size {
+    for (i, id) in ids.iter().enumerate() {
         let dir = TempDir::new().unwrap();
         let storage_config = BlockDBConfig {
             data_dir: dir.path().to_string_lossy().to_string(),
@@ -41,7 +41,7 @@ async fn spawn_cluster_secure(size: usize, security: ClusterSecurity) -> Cluster
         };
         // Fast timers so elections resolve quickly under test.
         let cluster_config = build_cluster_config(
-            &ids[i],
+            id,
             "127.0.0.1",
             base + i as u16,
             &peers,
@@ -213,6 +213,7 @@ async fn test_kv_requires_api_token() {
         cluster_secret: None,
         api_token: Some("s3cr3t-token".to_string()),
         tls: None,
+        master_key: None,
     };
     let cluster = spawn_cluster_secure(1, security).await;
     let _ = wait_for_leader(&cluster).await;
@@ -254,6 +255,7 @@ async fn test_raft_message_requires_cluster_secret() {
         cluster_secret: Some("cluster-shared-secret".to_string()),
         api_token: None,
         tls: None,
+        master_key: None,
     };
     let cluster = spawn_cluster_secure(1, security).await;
     let _ = wait_for_leader(&cluster).await;
@@ -285,6 +287,7 @@ async fn test_secured_cluster_elects_and_replicates() {
         cluster_secret: Some("abc".to_string()),
         api_token: Some("tok".to_string()),
         tls: None,
+        master_key: None,
     };
     let cluster = spawn_cluster_secure(3, security).await;
     let leader = wait_for_leader(&cluster).await;
@@ -443,6 +446,7 @@ async fn test_admin_add_node_endpoint_requires_cluster_secret() {
         cluster_secret: Some("adminsecret".to_string()),
         api_token: None,
         tls: None,
+        master_key: None,
     };
     let cluster = spawn_cluster_secure(1, security).await;
     let _ = wait_for_leader(&cluster).await;

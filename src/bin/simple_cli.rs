@@ -232,7 +232,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut input = String::new();
                 io::stdin().read_line(&mut input)?;
                 
-                let parts: Vec<&str> = input.trim().split_whitespace().collect();
+                let parts: Vec<&str> = input.split_whitespace().collect();
                 if parts.is_empty() {
                     continue;
                 }

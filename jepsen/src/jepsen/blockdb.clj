@@ -81,7 +81,7 @@
 
 (defn- read-set [node]
   (let [resp (http/get (str (base node) "/kv/scan")
-                       {:query-params {"prefix" "jset:" "limit" "1000000"}
+                       {:query-params {"prefix" "jset:" "limit" "10000" "linearizable" "true"}
                         :socket-timeout 10000 :connection-timeout 5000
                         :throw-exceptions false})]
     (when (= 200 (:status resp))
@@ -103,9 +103,13 @@
               (let [resp (add! (:node this) (:value op))]
                 (cond
                   (= 200 (:status resp)) (assoc op :type :ok)
-                  ;; 503 = no leader / leadership in transition: write not applied.
-                  (= 503 (:status resp)) (assoc op :type :fail :error :unavailable)
-                  :else (assoc op :type :fail :error (:status resp))))
+                  ;; 503 = commit/forwarding timeout or leadership transition: outcome is
+                  ;; indeterminate (the write may have committed on a majority), so it MUST
+                  ;; be recorded as :info, not :fail.
+                  (= 503 (:status resp)) (assoc op :type :info :error :indeterminate-503)
+                  ;; 409 = DuplicateKey (already written); 400 = bad request.
+                  (= 409 (:status resp)) (assoc op :type :fail :error :duplicate-key)
+                  :else (assoc op :type :info :error (:status resp))))
               (catch Exception e
                 (assoc op :type :info :error (.getMessage e))))
       :read (try
@@ -121,34 +125,57 @@
 (defn adds [] (map (fn [n] {:type :invoke :f :add :value n}) (range)))
 (defn reads [] (repeat {:type :invoke :f :read}))
 
+(defn- make-nemesis
+  "Build a nemesis by name: :partition (default), :kill (SIGKILL + restart), or :pause (SIGSTOP/SIGCONT)."
+  [kind]
+  (case kind
+    :kill  (nemesis/node-start-stopper
+             rand-nth
+             (fn start [_ node]
+               (c/su (c/exec :killall :-9 :blockdb-node :|| :true))
+               [:killed node])
+             (fn stop [test node]
+               (cu/start-daemon!
+                 {:logfile logfile :pidfile pidfile :chdir dir}
+                 binary
+                 :--node-id node
+                 :--host "0.0.0.0"
+                 :--port port
+                 :--peers (peers-arg test)
+                 :--data-dir data-dir)
+               [:restarted node]))
+    :pause (nemesis/hammer-time "blockdb-node")
+    (nemesis/partition-random-halves)))
+
 (defn blockdb-test
   [opts]
-  (merge
-    tests/noop-test
-    {:name    "blockdb-set-partition"
-     :os      debian/os
-     :db      (db)
-     :client  (Client. nil)
-     :nemesis (nemesis/partition-random-halves)
-     :checker (checker/compose
-                {:set-full (checker/set-full {:linearizable? false})
-                 :perf     (checker/perf)
-                 :timeline (checker/timeline)})
-     :generator
-     (gen/phases
-       (->> (gen/mix [(adds) (reads)])
-            (gen/stagger 1/50)
-            (gen/nemesis
-              (cycle [(gen/sleep 5)
-                      {:type :info :f :start}
-                      (gen/sleep 15)
-                      {:type :info :f :stop}]))
-            (gen/time-limit (:time-limit opts 120)))
-       ;; Heal, settle, and do a final read on every node.
-       (gen/nemesis {:type :info :f :stop})
-       (gen/sleep 10)
-       (gen/clients (gen/each-thread {:type :invoke :f :read})))}
-    opts))
+  (let [nemesis-kind (:nemesis-kind opts :partition)]
+    (merge
+      tests/noop-test
+      {:name    (str "blockdb-set-" (name nemesis-kind))
+       :os      debian/os
+       :db      (db)
+       :client  (Client. nil)
+       :nemesis (make-nemesis nemesis-kind)
+       :checker (checker/compose
+                  {:set-full (checker/set-full {:linearizable? true})
+                   :perf     (checker/perf)
+                   :timeline (checker/timeline)})
+       :generator
+       (gen/phases
+         (->> (gen/mix [(adds) (reads)])
+              (gen/stagger 1/50)
+              (gen/nemesis
+                (cycle [(gen/sleep 5)
+                        {:type :info :f :start}
+                        (gen/sleep 15)
+                        {:type :info :f :stop}]))
+              (gen/time-limit (:time-limit opts 120)))
+         ;; Heal, settle, and do a final read on every node.
+         (gen/nemesis {:type :info :f :stop})
+         (gen/sleep 10)
+         (gen/clients (gen/each-thread {:type :invoke :f :read})))}
+      opts)))
 
 (defn -main
   [& args]

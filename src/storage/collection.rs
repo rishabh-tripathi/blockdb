@@ -320,7 +320,7 @@ impl Collection {
         let mut indexes = self.indexes.write().unwrap();
         
         // For each index, add the key to the index
-        for (_index_name, index_keys) in indexes.iter_mut() {
+        for index_keys in indexes.values_mut() {
             index_keys.push(key.to_vec());
         }
 
@@ -368,7 +368,7 @@ impl CollectionManager {
     pub fn new(config: BlockDBConfig) -> Result<Self, BlockDBError> {
         // Ensure collections directory exists
         std::fs::create_dir_all(format!("{}/collections", config.data_dir))
-            .map_err(|e| BlockDBError::IoError(e))?;
+            .map_err(BlockDBError::IoError)?;
 
         let manager = Self {
             collections: Arc::new(RwLock::new(HashMap::new())),
@@ -460,14 +460,14 @@ impl CollectionManager {
         let metadata_path = format!("{}/collections/{}/metadata.toml", self.config.data_dir, collection_id);
         if std::path::Path::new(&metadata_path).exists() {
             std::fs::remove_file(&metadata_path)
-                .map_err(|e| BlockDBError::IoError(e))?;
+                .map_err(BlockDBError::IoError)?;
         }
 
         // Remove collection data directory
         let collection_dir = format!("{}/collections/{}", self.config.data_dir, collection_id);
         if std::path::Path::new(&collection_dir).exists() {
             std::fs::remove_dir_all(&collection_dir)
-                .map_err(|e| BlockDBError::IoError(e))?;
+                .map_err(BlockDBError::IoError)?;
         }
 
         println!("✅ Collection '{}' dropped successfully", collection_id);
@@ -629,10 +629,10 @@ impl CollectionManager {
         }
 
         let entries = std::fs::read_dir(&collections_dir)
-            .map_err(|e| BlockDBError::IoError(e))?;
+            .map_err(BlockDBError::IoError)?;
 
         for entry in entries {
-            let entry = entry.map_err(|e| BlockDBError::IoError(e))?;
+            let entry = entry.map_err(BlockDBError::IoError)?;
             let collection_id = entry.file_name().to_string_lossy().to_string();
             
             // Load metadata
@@ -675,14 +675,14 @@ impl CollectionManager {
         if let Some(metadata) = metadata {
             let collection_dir = format!("{}/collections/{}", self.config.data_dir, collection_id);
             std::fs::create_dir_all(&collection_dir)
-                .map_err(|e| BlockDBError::IoError(e))?;
+                .map_err(BlockDBError::IoError)?;
 
             let metadata_path = format!("{}/metadata.toml", collection_dir);
             let metadata_toml = toml::to_string(&metadata)
                 .map_err(|e| BlockDBError::ApiError(format!("Failed to serialize metadata: {}", e)))?;
 
             std::fs::write(&metadata_path, metadata_toml)
-                .map_err(|e| BlockDBError::IoError(e))?;
+                .map_err(BlockDBError::IoError)?;
         }
 
         Ok(())
@@ -691,7 +691,7 @@ impl CollectionManager {
     fn load_collection_metadata(&self, collection_id: &str) -> Result<CollectionMetadata, BlockDBError> {
         let metadata_path = format!("{}/collections/{}/metadata.toml", self.config.data_dir, collection_id);
         let metadata_content = std::fs::read_to_string(&metadata_path)
-            .map_err(|e| BlockDBError::IoError(e))?;
+            .map_err(BlockDBError::IoError)?;
 
         let metadata: CollectionMetadata = toml::from_str(&metadata_content)
             .map_err(|e| BlockDBError::ApiError(format!("Failed to parse metadata: {}", e)))?;

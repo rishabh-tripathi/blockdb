@@ -44,21 +44,31 @@ pub struct AuditEvent {
 
 impl AuditEvent {
     fn canonical(&self) -> Vec<u8> {
-        // Stable, field-ordered encoding independent of JSON key order.
+        // Length-prefixed, Option-tagged encoding: immune to NUL-byte delimiter
+        // collisions and distinguishes None from Some("").
+        fn push_str(buf: &mut Vec<u8>, s: &str) {
+            buf.extend_from_slice(&(s.len() as u32).to_be_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        fn push_opt(buf: &mut Vec<u8>, opt: Option<&str>) {
+            match opt {
+                None => buf.push(0),
+                Some(s) => {
+                    buf.push(1);
+                    push_str(buf, s);
+                }
+            }
+        }
         let mut buf = Vec::new();
         buf.extend_from_slice(&self.timestamp_ms.to_be_bytes());
-        buf.extend_from_slice(self.actor.as_deref().unwrap_or("").as_bytes());
-        buf.push(0);
-        buf.extend_from_slice(self.action.as_bytes());
-        buf.push(0);
-        buf.extend_from_slice(self.target.as_deref().unwrap_or("").as_bytes());
-        buf.push(0);
-        buf.extend_from_slice(match self.outcome {
-            Outcome::Success => b"success",
-            Outcome::Failure => b"failure",
+        push_opt(&mut buf, self.actor.as_deref());
+        push_str(&mut buf, &self.action);
+        push_opt(&mut buf, self.target.as_deref());
+        buf.push(match self.outcome {
+            Outcome::Success => 1,
+            Outcome::Failure => 0,
         });
-        buf.push(0);
-        buf.extend_from_slice(self.detail.as_deref().unwrap_or("").as_bytes());
+        push_opt(&mut buf, self.detail.as_deref());
         buf
     }
 }
@@ -106,17 +116,37 @@ fn now_ms() -> u64 {
 }
 
 impl AuditLog {
-    /// Open (or create) the audit log at `dir/audit.log`, resuming the hash chain.
+    /// Open (or create) the audit log at `dir/audit.log`, verifying the existing chain
+    /// and truncating any crash-truncated final line before resuming.
     pub fn open(dir: &Path) -> Result<Self, BlockDBError> {
         std::fs::create_dir_all(dir)
             .map_err(|e| BlockDBError::StorageError(format!("create audit dir: {}", e)))?;
         let path = dir.join("audit.log");
 
-        // Recover the last chain hash by reading the final record.
-        let last_hash = Self::read_all(&path)?
-            .last()
-            .map(|r| r.hash.clone())
-            .unwrap_or_else(|| GENESIS_HASH.to_string());
+        // Recover and verify existing records; truncate a crash-torn final line if present.
+        let (records, valid_len, file_len) = Self::read_and_check_tail(&path)?;
+        if valid_len < file_len {
+            let f = OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .map_err(|e| BlockDBError::StorageError(format!("truncate audit log: {}", e)))?;
+            f.set_len(valid_len)
+                .and_then(|_| f.sync_all())
+                .map_err(|e| BlockDBError::StorageError(format!("truncate audit log: {}", e)))?;
+        }
+
+        // Verify chain integrity on open so new entries never chain onto a tampered log.
+        let mut prev = GENESIS_HASH.to_string();
+        for (i, rec) in records.iter().enumerate() {
+            if rec.prev_hash != prev || chain_hash(&rec.prev_hash, &rec.event) != rec.hash {
+                return Err(BlockDBError::BlockchainError(format!(
+                    "audit chain broken at record {} on open",
+                    i
+                )));
+            }
+            prev = rec.hash.clone();
+        }
+        let last_hash = prev;
 
         let file = OpenOptions::new()
             .create(true)
@@ -128,6 +158,50 @@ impl AuditLog {
             path,
             inner: Mutex::new(AuditState { file, last_hash }),
         })
+    }
+
+    fn read_and_check_tail(path: &Path) -> Result<(Vec<AuditRecord>, u64, u64), BlockDBError> {
+        if !path.exists() {
+            return Ok((Vec::new(), 0, 0));
+        }
+        let file =
+            File::open(path).map_err(|e| BlockDBError::StorageError(format!("read audit: {}", e)))?;
+        let file_len = file
+            .metadata()
+            .map_err(|e| BlockDBError::StorageError(format!("stat audit: {}", e)))?
+            .len();
+        let mut reader = BufReader::new(file);
+        let mut records = Vec::new();
+        let mut pos: u64 = 0;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader
+                .read_line(&mut line)
+                .map_err(|e| BlockDBError::StorageError(format!("read audit: {}", e)))?;
+            if n == 0 {
+                break;
+            }
+            let next_pos = pos + n as u64;
+            if line.trim().is_empty() {
+                pos = next_pos;
+                continue;
+            }
+            match serde_json::from_str::<AuditRecord>(&line) {
+                Ok(rec) => {
+                    records.push(rec);
+                    pos = next_pos;
+                }
+                Err(e) => {
+                    // Only tolerate an incomplete final line (no trailing newline at EOF).
+                    if next_pos == file_len && !line.ends_with('\n') {
+                        break;
+                    }
+                    return Err(BlockDBError::InvalidData(format!("corrupt audit record: {}", e)));
+                }
+            }
+        }
+        Ok((records, pos, file_len))
     }
 
     fn read_all(path: &Path) -> Result<Vec<AuditRecord>, BlockDBError> {
@@ -151,7 +225,7 @@ impl AuditLog {
 
     /// Append an event, linking it into the hash chain, and fsync it.
     pub fn record(&self, event: AuditEvent) -> Result<(), BlockDBError> {
-        let mut st = self.inner.lock().unwrap();
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let prev_hash = st.last_hash.clone();
         let hash = chain_hash(&prev_hash, &event);
         let record = AuditRecord { event, prev_hash, hash: hash.clone() };
@@ -160,7 +234,7 @@ impl AuditLog {
         st.file
             .write_all(line.as_bytes())
             .and_then(|_| st.file.write_all(b"\n"))
-            .and_then(|_| st.file.sync_data())
+            .and_then(|_| st.file.sync_all())
             .map_err(|e| BlockDBError::StorageError(format!("write audit: {}", e)))?;
         st.last_hash = hash;
         Ok(())
@@ -262,7 +336,10 @@ mod tests {
         assert_ne!(content, tampered);
         std::fs::write(&path, tampered).unwrap();
 
-        let log = AuditLog::open(dir.path()).unwrap();
-        assert!(log.verify().is_err(), "tampering must break the hash chain");
+        // Fail-fast: opening a tampered audit log is rejected immediately.
+        assert!(
+            AuditLog::open(dir.path()).is_err(),
+            "tampering must be detected on open"
+        );
     }
 }

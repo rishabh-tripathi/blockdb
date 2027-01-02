@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant};
 use tokio::sync::{RwLock, Mutex, mpsc};
 use tokio::time::{interval, timeout};
 use async_trait::async_trait;
@@ -31,6 +31,7 @@ pub struct RaftNode {
     match_index: Arc<RwLock<HashMap<NodeId, u64>>>,
     message_sender: mpsc::UnboundedSender<(NodeId, ConsensusMessage)>,
     message_receiver: Arc<Mutex<mpsc::UnboundedReceiver<(NodeId, ConsensusMessage)>>>,
+    #[allow(clippy::type_complexity)]
     client_requests: Arc<Mutex<HashMap<Uuid, tokio::sync::oneshot::Sender<Result<(), BlockDBError>>>>>,
     is_running: Arc<RwLock<bool>>,
     /// Delivers outbound messages to peers (HTTP in production, no-op for local tests).
@@ -158,13 +159,34 @@ impl RaftNode {
     /// Durably persist `currentTerm`/`votedFor`. Must be called (and awaited) after a
     /// term or vote change and before the node acts on it externally (replies to a
     /// vote, sends RequestVote), so a crash never causes a double-vote or lost term.
-    async fn persist_hard_state(&self, current_term: u64, voted_for: Option<String>) {
+    async fn persist_hard_state(
+        &self,
+        current_term: u64,
+        voted_for: Option<String>,
+    ) -> Result<(), BlockDBError> {
         if let Some(store) = &self.hard_state_store {
             let hs = HardState { current_term, voted_for };
             let store = store.lock().await;
-            if let Err(e) = store.save(&hs) {
+            store.save(&hs).map_err(|e| {
                 tracing::error!(error = %e, "failed to persist raft hard state");
-            }
+                BlockDBError::ConsensusError(format!("persist raft hard state failed: {}", e))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Snapshot of the live dynamic peer set (excludes self). Used by `ClusterNode` for
+    /// leader forwarding and status reporting so dynamically added nodes are reachable.
+    pub async fn active_peers(&self) -> HashMap<NodeId, NodeAddress> {
+        self.active_peers.read().await.clone()
+    }
+
+    /// Fail all in-flight client waiters immediately when this node steps down from
+    /// leadership instead of letting them hang until timeout.
+    async fn fail_pending_client_requests(&self, reason: &str) {
+        let mut requests = self.client_requests.lock().await;
+        for (_, tx) in requests.drain() {
+            let _ = tx.send(Err(BlockDBError::ConsensusError(reason.to_string())));
         }
     }
 
@@ -199,9 +221,7 @@ impl RaftNode {
         (size / 2) + 1
     }
 
-    /// Apply a membership change to the live peer set and replication bookkeeping.
-    /// Called as the config entry is appended (apply-on-append) on every node, so the
-    /// new configuration governs quorum decisions immediately.
+    /// Apply a committed membership change to the live peer set and replication bookkeeping.
     async fn apply_membership_change(&self, op: &LogOperation) {
         match op {
             LogOperation::AddNode { node_id, address } => {
@@ -226,6 +246,18 @@ impl RaftNode {
                 tracing::info!(node = %node_id.0, "membership: added node");
             }
             LogOperation::RemoveNode { node_id } => {
+                if *node_id == self.config.node_id {
+                    // Self-removal: step down if we were leader.
+                    let mut state = self.state.write().await;
+                    if matches!(state.state, RaftState::Leader) {
+                        state.state = RaftState::Follower;
+                        state.leader_id = None;
+                        drop(state);
+                        self.fail_pending_client_requests("node removed from cluster").await;
+                    }
+                    tracing::info!(node = %node_id.0, "membership: self removed from cluster");
+                    return;
+                }
                 self.active_peers.write().await.remove(node_id);
                 self.next_index.write().await.remove(node_id);
                 self.match_index.write().await.remove(node_id);
@@ -254,15 +286,8 @@ impl RaftNode {
         false
     }
 
-    /// Append a membership-change entry on the leader, apply it immediately
-    /// (apply-on-append), replicate, and wait for it to commit.
+    /// Append a membership-change entry on the leader, replicate, and wait for it to commit.
     async fn propose_membership_change(&self, op: LogOperation) -> Result<(), BlockDBError> {
-        {
-            let state = self.state.read().await;
-            if !matches!(state.state, RaftState::Leader) {
-                return Err(BlockDBError::ConsensusError("not the leader".to_string()));
-            }
-        }
         if self.membership_change_pending().await {
             return Err(BlockDBError::ConsensusError(
                 "a membership change is already in progress".to_string(),
@@ -271,15 +296,18 @@ impl RaftNode {
 
         let request_id = Uuid::new_v4();
         {
-            let mut log = self.log.write().await;
+            // Canonical lock order: state -> log (eliminates AB-BA deadlock and leadership TOCTOU).
             let state = self.state.read().await;
+            if !matches!(state.state, RaftState::Leader) {
+                return Err(BlockDBError::ConsensusError("not the leader".to_string()));
+            }
+            let mut log = self.log.write().await;
             let entry = LogEntry::new(
                 log.last_log_index() + 1,
                 state.current_term.clone(),
                 op.clone(),
                 request_id,
             );
-            drop(state);
             log.append(entry)?;
         }
 
@@ -369,12 +397,11 @@ impl RaftNode {
                 // Election timeout
                 _ = election_timer.tick() => {
                     let state = self.state.read().await;
-                    if matches!(state.state, RaftState::Follower | RaftState::Candidate) {
-                        if state.is_election_timeout(self.random_election_timeout()) {
+                    if matches!(state.state, RaftState::Follower | RaftState::Candidate)
+                        && state.is_election_timeout(self.random_election_timeout()) {
                             drop(state);
                             self.start_election().await;
                         }
-                    }
                 }
                 
                 // Heartbeat (if leader)
@@ -440,14 +467,8 @@ impl RaftNode {
 
         // Leader stickiness (Raft dissertation §4.2.3): if we currently have a leader
         // and have heard from it within the minimum election timeout, ignore this vote
-        // request outright — don't grant it and don't advance our term. This stops a
-        // partitioned or just-restarted node (whose term has drifted upward) from
-        // forcing a healthy leader to step down and causing an availability blip.
-        let heard_recently = state
-            .last_heartbeat
-            .elapsed()
-            .map(|e| e < self.config.election_timeout)
-            .unwrap_or(false);
+        // request outright — don't grant it and don't advance our term.
+        let heard_recently = state.last_heartbeat.elapsed() < self.config.election_timeout;
         if state.leader_id.is_some()
             && state.leader_id.as_ref() != Some(&candidate_id)
             && heard_recently
@@ -465,22 +486,28 @@ impl RaftNode {
 
         let mut vote_granted = false;
         let mut dirty = false;
+        let mut stepped_down = false;
 
         // Update term if newer
         if term.0 > state.current_term.0 {
+            if matches!(state.state, RaftState::Leader) {
+                stepped_down = true;
+            }
             state.current_term = term.clone();
             state.voted_for = None;
             state.state = RaftState::Follower;
+            state.leader_id = None;
             dirty = true;
         }
 
-        // Grant vote if conditions are met
+        // Grant vote if conditions are met (a sitting leader in the same term already has
+        // voted_for == Some(self), so it can never grant a second vote in its own term).
         if term.0 == state.current_term.0 &&
            (state.voted_for.is_none() || state.voted_for.as_ref() == Some(&candidate_id)) &&
            log.is_up_to_date(last_log_index, &last_log_term) {
             vote_granted = true;
             state.voted_for = Some(candidate_id);
-            state.last_heartbeat = SystemTime::now();
+            state.last_heartbeat = Instant::now();
             dirty = true;
         }
 
@@ -494,10 +521,14 @@ impl RaftNode {
         drop(state);
         drop(log);
 
+        if stepped_down {
+            self.fail_pending_client_requests("stepped down on higher term").await;
+        }
+
         // Raft safety: a granted vote (or an advanced term) must be on durable storage
         // before we tell the candidate, so a crash+restart never double-votes in a term.
-        if dirty {
-            self.persist_hard_state(persist_term, persist_vote).await;
+        if dirty && self.persist_hard_state(persist_term, persist_vote).await.is_err() {
+            return;
         }
 
         self.send_message(sender, response).await;
@@ -508,12 +539,17 @@ impl RaftNode {
         
         // Update term if newer
         if term.0 > state.current_term.0 {
+            let was_leader = matches!(state.state, RaftState::Leader);
             state.current_term = term;
             state.state = RaftState::Follower;
             state.voted_for = None;
+            state.leader_id = None;
             let persist_term = state.current_term.0;
             drop(state);
-            self.persist_hard_state(persist_term, None).await;
+            if was_leader {
+                self.fail_pending_client_requests("stepped down on higher term").await;
+            }
+            let _ = self.persist_hard_state(persist_term, None).await;
             return;
         }
 
@@ -529,25 +565,44 @@ impl RaftNode {
             if votes_received >= self.cluster_majority().await {
                 // Won the election: become leader for this term.
                 state.become_leader(self.config.node_id.clone());
+                let leader_term = state.current_term.clone();
+                // Raft §5.4.2: append a no-op entry in our new term so any uncommitted
+                // entries from previous terms can commit promptly once this no-op replicates.
+                {
+                    let mut log = self.log.write().await;
+                    let noop = LogEntry::new(
+                        log.last_log_index() + 1,
+                        leader_term,
+                        LogOperation::NoOp,
+                        Uuid::new_v4(),
+                    );
+                    if let Err(e) = log.append(noop) {
+                        tracing::error!(error = %e, "failed to append leader no-op entry");
+                    }
+                }
                 drop(state);
 
                 self.initialize_leader_state().await;
-                // Immediately assert leadership with heartbeats so followers stop
-                // their election timers.
+                // Immediately assert leadership with heartbeats/replication.
                 self.send_heartbeats().await;
             }
         }
     }
     
+    #[allow(clippy::too_many_arguments)]
     async fn handle_append_entries(&self, sender: NodeId, term: Term, leader_id: NodeId, prev_log_index: u64, prev_log_term: Term, entries: Vec<LogEntry>, leader_commit: u64) {
         let mut state = self.state.write().await;
         let mut log = self.log.write().await;
 
         let mut success = false;
         let mut dirty = false;
+        let mut stepped_down = false;
 
         // Update term if newer
         if term.0 > state.current_term.0 {
+            if matches!(state.state, RaftState::Leader) {
+                stepped_down = true;
+            }
             state.current_term = term.clone();
             state.state = RaftState::Follower;
             state.voted_for = None;
@@ -556,14 +611,17 @@ impl RaftNode {
 
         // Accept leader if term is current
         if term.0 == state.current_term.0 {
+            if matches!(state.state, RaftState::Leader) {
+                stepped_down = true;
+            }
             state.state = RaftState::Follower;
             state.leader_id = Some(leader_id);
-            state.last_heartbeat = SystemTime::now();
+            state.last_heartbeat = Instant::now();
 
             // Check log consistency
             if prev_log_index == 0 ||
                (prev_log_index <= log.last_log_index() &&
-                log.get_term(prev_log_index).map_or(false, |t| t.0 == prev_log_term.0)) {
+                log.get_term(prev_log_index).is_some_and(|t| t.0 == prev_log_term.0)) {
 
                 // Append entries — persisted durably inside append_entries before success.
                 success = match log.append_entries(prev_log_index, entries) {
@@ -593,14 +651,17 @@ impl RaftNode {
         drop(state);
         drop(log);
 
+        if stepped_down {
+            self.fail_pending_client_requests("stepped down on AppendEntries").await;
+        }
+
         // Persist an advanced term before acknowledging the leader.
-        if dirty {
-            self.persist_hard_state(persist_term, persist_vote).await;
+        if dirty && self.persist_hard_state(persist_term, persist_vote).await.is_err() {
+            return;
         }
 
         // If the leader advanced our commit index, apply the newly-committed entries
         // to our local state machine so this follower stays consistent with the leader.
-        // Membership changes are adopted inside apply_committed (apply-on-commit).
         if success {
             self.apply_committed().await;
         }
@@ -613,12 +674,17 @@ impl RaftNode {
         
         // Update term if newer
         if term.0 > state.current_term.0 {
+            let was_leader = matches!(state.state, RaftState::Leader);
             state.current_term = term;
             state.state = RaftState::Follower;
             state.voted_for = None;
+            state.leader_id = None;
             let persist_term = state.current_term.0;
             drop(state);
-            self.persist_hard_state(persist_term, None).await;
+            if was_leader {
+                self.fail_pending_client_requests("stepped down on higher term").await;
+            }
+            let _ = self.persist_hard_state(persist_term, None).await;
             return;
         }
 
@@ -630,12 +696,23 @@ impl RaftNode {
         drop(state);
         
         if success {
-            // Update match and next indices
+            // Update match and next indices monotonically so reordered HTTP responses
+            // can never regress a follower's progress.
             let mut next_index = self.next_index.write().await;
             let mut match_index_map = self.match_index.write().await;
-            
-            match_index_map.insert(sender.clone(), match_index);
-            next_index.insert(sender, match_index + 1);
+
+            let updated_match = match_index_map
+                .get(&sender)
+                .copied()
+                .unwrap_or(0)
+                .max(match_index);
+            match_index_map.insert(sender.clone(), updated_match);
+            let updated_next = next_index
+                .get(&sender)
+                .copied()
+                .unwrap_or(1)
+                .max(updated_match + 1);
+            next_index.insert(sender, updated_next);
             
             drop(next_index);
             drop(match_index_map);
@@ -643,16 +720,18 @@ impl RaftNode {
             // Update commit index
             self.update_commit_index().await;
         } else {
-            // Decrement next index and retry
+            // Decrement next index (bounded below by match_index + 1) and retry
+            let match_floor = self.match_index.read().await.get(&sender).copied().unwrap_or(0);
             let mut next_index = self.next_index.write().await;
             if let Some(index) = next_index.get_mut(&sender) {
-                *index = (*index).saturating_sub(1).max(1);
+                *index = (*index).saturating_sub(1).max(match_floor + 1);
             }
         }
     }
 
     /// Follower side of InstallSnapshot: a leader is catching us up with a state-machine
     /// snapshot because we fell below its compacted log.
+    #[allow(clippy::too_many_arguments)]
     async fn handle_install_snapshot(
         &self,
         sender: NodeId,
@@ -664,35 +743,49 @@ impl RaftNode {
         data: Vec<u8>,
     ) {
         let mut dirty = false;
+        let mut stepped_down = false;
         {
             let mut state = self.state.write().await;
             if term.0 < state.current_term.0 {
                 // Stale leader: reject with our current term.
+                let last_index = self.log.read().await.last_log_index();
                 let response = ConsensusMessage::InstallSnapshotResponse {
                     term: state.current_term.clone(),
-                    last_index: self.log.read().await.last_log_index(),
+                    last_index,
                 };
                 drop(state);
                 self.send_message(sender, response).await;
                 return;
             }
             if term.0 > state.current_term.0 {
+                if matches!(state.state, RaftState::Leader) {
+                    stepped_down = true;
+                }
                 state.current_term = term.clone();
                 state.voted_for = None;
                 dirty = true;
+            } else if matches!(state.state, RaftState::Leader) {
+                stepped_down = true;
             }
             state.state = RaftState::Follower;
             state.leader_id = Some(leader_id);
-            state.last_heartbeat = SystemTime::now();
+            state.last_heartbeat = Instant::now();
         }
 
-        // If we are already at or beyond the snapshot point, ignore the data but ack.
-        let our_last = self.log.read().await.last_log_index();
-        let our_base = self.log.read().await.base_index();
-        if last_included_index <= our_base {
+        if stepped_down {
+            self.fail_pending_client_requests("stepped down on InstallSnapshot").await;
+        }
+
+        // If we have already committed at or beyond the snapshot point, ignore the stale
+        // snapshot so we never regress commit_index or last_applied.
+        let (our_last, our_commit) = {
+            let log = self.log.read().await;
+            (log.last_log_index(), log.get_commit_index())
+        };
+        if last_included_index <= our_commit {
             let (persist_term, persist_vote) = self.term_and_vote().await;
-            if dirty {
-                self.persist_hard_state(persist_term, persist_vote).await;
+            if dirty && self.persist_hard_state(persist_term, persist_vote).await.is_err() {
+                return;
             }
             let response = ConsensusMessage::InstallSnapshotResponse {
                 term: Term(persist_term),
@@ -702,11 +795,27 @@ impl RaftNode {
             return;
         }
 
-        // Restore the state machine FIRST (so a crash before advancing the log never
-        // claims state we don't have), then install the snapshot baseline in the log.
+        // Crash-safe ordering:
+        // 1. Restore the state machine first.
+        // 2. Persist SnapshotStore metadata BEFORE truncating the Raft log so a crash
+        //    between steps 2 and 3 reconciles cleanly on restart.
+        // 3. Truncate/reset the Raft log to (last_included_index, last_included_term).
         if let Err(e) = self.state_machine.restore(&data).await {
             tracing::error!(error = %e, "failed to restore snapshot; aborting install");
             return;
+        }
+
+        if let Some(store) = &self.snapshot_store {
+            let meta = SnapshotMeta {
+                base_index: last_included_index,
+                base_term: last_included_term.0,
+                membership: membership.clone(),
+            };
+            let store = store.lock().await;
+            if let Err(e) = store.save(&meta) {
+                tracing::error!(error = %e, "failed to persist snapshot baseline; aborting install");
+                return;
+            }
         }
 
         {
@@ -728,22 +837,9 @@ impl RaftNode {
             }
         }
 
-        // Persist the snapshot baseline + membership so a restart recovers it.
-        if let Some(store) = &self.snapshot_store {
-            let meta = SnapshotMeta {
-                base_index: last_included_index,
-                base_term: last_included_term.0,
-                membership,
-            };
-            let store = store.lock().await;
-            if let Err(e) = store.save(&meta) {
-                tracing::error!(error = %e, "failed to persist snapshot baseline");
-            }
-        }
-
         let (persist_term, persist_vote) = self.term_and_vote().await;
-        if dirty {
-            self.persist_hard_state(persist_term, persist_vote).await;
+        if dirty && self.persist_hard_state(persist_term, persist_vote).await.is_err() {
+            return;
         }
 
         tracing::info!(last_included_index, "installed snapshot from leader");
@@ -754,16 +850,21 @@ impl RaftNode {
         self.send_message(sender, response).await;
     }
 
-    /// Leader side of the InstallSnapshot ack: advance the follower's indices.
+    /// Leader side of the InstallSnapshot ack: advance the follower's indices monotonically.
     async fn handle_install_snapshot_response(&self, sender: NodeId, term: Term, last_index: u64) {
         let mut state = self.state.write().await;
         if term.0 > state.current_term.0 {
+            let was_leader = matches!(state.state, RaftState::Leader);
             state.current_term = term;
             state.state = RaftState::Follower;
             state.voted_for = None;
+            state.leader_id = None;
             let persist_term = state.current_term.0;
             drop(state);
-            self.persist_hard_state(persist_term, None).await;
+            if was_leader {
+                self.fail_pending_client_requests("stepped down on higher term").await;
+            }
+            let _ = self.persist_hard_state(persist_term, None).await;
             return;
         }
         if !matches!(state.state, RaftState::Leader) || term.0 != state.current_term.0 {
@@ -773,8 +874,10 @@ impl RaftNode {
         {
             let mut next_index = self.next_index.write().await;
             let mut match_index = self.match_index.write().await;
-            match_index.insert(sender.clone(), last_index);
-            next_index.insert(sender, last_index + 1);
+            let updated_match = match_index.get(&sender).copied().unwrap_or(0).max(last_index);
+            match_index.insert(sender.clone(), updated_match);
+            let updated_next = next_index.get(&sender).copied().unwrap_or(1).max(updated_match + 1);
+            next_index.insert(sender, updated_next);
         }
         self.update_commit_index().await;
     }
@@ -786,13 +889,6 @@ impl RaftNode {
     }
 
     async fn handle_client_request(&self, operation: Operation, request_id: Uuid) -> Result<(), BlockDBError> {
-        {
-            let state = self.state.read().await;
-            if !matches!(state.state, RaftState::Leader) {
-                return Err(BlockDBError::ConsensusError("not the leader".to_string()));
-            }
-        }
-
         // Only writes go through the replicated log.
         let log_operation = match operation {
             Operation::Put { key, value } => LogOperation::Put { key, value },
@@ -804,18 +900,35 @@ impl RaftNode {
             }
         };
 
-        // Append the entry to the leader's log (persisted durably before it counts
-        // toward commitment).
+        self.propose_log_op_with_id(log_operation, request_id).await
+    }
+
+    /// Propose an arbitrary `LogOperation` (e.g. `GdprPutKey`, `GdprEraseSubject`) through
+    /// Raft consensus and wait for it to commit and apply.
+    pub async fn propose_log_op(&self, log_operation: LogOperation) -> Result<(), BlockDBError> {
+        self.propose_log_op_with_id(log_operation, Uuid::new_v4()).await
+    }
+
+    async fn propose_log_op_with_id(
+        &self,
+        log_operation: LogOperation,
+        request_id: Uuid,
+    ) -> Result<(), BlockDBError> {
+        // Append the entry to the leader's log using canonical lock order: state -> log.
+        // Holding state.read() across the append eliminates both the AB-BA deadlock and
+        // the leadership-check TOCTOU race.
         {
-            let mut log = self.log.write().await;
             let state = self.state.read().await;
+            if !matches!(state.state, RaftState::Leader) {
+                return Err(BlockDBError::ConsensusError("not the leader".to_string()));
+            }
+            let mut log = self.log.write().await;
             let entry = LogEntry::new(
                 log.last_log_index() + 1,
                 state.current_term.clone(),
                 log_operation,
                 request_id,
             );
-            drop(state);
             log.append(entry)?;
         }
 
@@ -826,9 +939,7 @@ impl RaftNode {
             client_requests.insert(request_id, tx);
         }
 
-        // Replicate to followers, then try to advance the commit index. For a
-        // single-node cluster (majority == 1) this commits and applies immediately;
-        // for a multi-node cluster the commit happens once a majority acknowledges.
+        // Replicate to followers, then try to advance the commit index.
         self.replicate_to_followers().await;
         self.update_commit_index().await;
 
@@ -858,24 +969,20 @@ impl RaftNode {
     /// locally and gets a linearizable result. Returns an error if this node is not
     /// the leader (the caller should forward to the leader).
     pub async fn linearizable_barrier(&self) -> Result<(), BlockDBError> {
+        let request_id = Uuid::new_v4();
         {
+            // Canonical lock order: state -> log.
             let state = self.state.read().await;
             if !matches!(state.state, RaftState::Leader) {
                 return Err(BlockDBError::ConsensusError("not the leader".to_string()));
             }
-        }
-
-        let request_id = Uuid::new_v4();
-        {
             let mut log = self.log.write().await;
-            let state = self.state.read().await;
             let entry = LogEntry::new(
                 log.last_log_index() + 1,
                 state.current_term.clone(),
                 LogOperation::NoOp,
                 request_id,
             );
-            drop(state);
             log.append(entry)?;
         }
 
@@ -937,7 +1044,9 @@ impl RaftNode {
             drop(state);
             drop(log);
             // Durably record the new term + self-vote even in single-node mode.
-            self.persist_hard_state(persist_term, Some(self_id)).await;
+            if self.persist_hard_state(persist_term, Some(self_id)).await.is_err() {
+                return;
+            }
             self.initialize_leader_state().await;
             return;
         }
@@ -954,7 +1063,9 @@ impl RaftNode {
 
         // Raft safety: persist the incremented term and self-vote before soliciting
         // votes, so a crash+restart cannot vote again in this term.
-        self.persist_hard_state(persist_term, Some(self_id)).await;
+        if self.persist_hard_state(persist_term, Some(self_id)).await.is_err() {
+            return;
+        }
 
         // Send vote requests to all peers
         for peer_id in self.peers_snapshot().await.keys() {
@@ -967,23 +1078,22 @@ impl RaftNode {
     }
     
     async fn replicate_to_followers(&self) {
-        let state = self.state.read().await;
+        let (current_term, leader_id) = {
+            let state = self.state.read().await;
+            if !matches!(state.state, RaftState::Leader) {
+                return;
+            }
+            (state.current_term.clone(), self.config.node_id.clone())
+        };
         
-        if !matches!(state.state, RaftState::Leader) {
-            return;
-        }
-        
-        let current_term = state.current_term.clone();
-        let leader_id = self.config.node_id.clone();
-        
-        drop(state);
-        
-        let (appends, snapshot_targets, base_index, base_term) = {
+        let (appends, snapshot_targets, snap_index, snap_term) = {
             let log = self.log.read().await;
             let next_index = self.next_index.read().await;
             let leader_commit = log.get_commit_index();
             let base_index = log.base_index();
-            let base_term = log.base_term();
+            let last_applied = log.get_last_applied();
+            let snap_index = last_applied.max(base_index);
+            let snap_term = log.get_term(snap_index).unwrap_or_else(|| log.base_term());
 
             let mut appends: Vec<(NodeId, ConsensusMessage)> = Vec::new();
             let mut snapshot_targets: Vec<NodeId> = Vec::new();
@@ -1014,7 +1124,7 @@ impl RaftNode {
                     },
                 ));
             }
-            (appends, snapshot_targets, base_index, base_term)
+            (appends, snapshot_targets, snap_index, snap_term)
         };
 
         for (peer_id, message) in appends {
@@ -1022,7 +1132,9 @@ impl RaftNode {
         }
 
         if !snapshot_targets.is_empty() {
-            // Build the snapshot once for all lagging followers.
+            // Build the snapshot once for all lagging followers. Tag it with `snap_index`
+            // (last_applied) so the snapshot's index/term accurately matches the live
+            // state machine contents rather than an older compaction base_index.
             let data = self.state_machine.snapshot().await.unwrap_or_default();
             let membership: Vec<(String, String, u16)> = self
                 .active_peers
@@ -1034,8 +1146,8 @@ impl RaftNode {
             let msg = ConsensusMessage::InstallSnapshot {
                 term: current_term.clone(),
                 leader_id: leader_id.clone(),
-                last_included_index: base_index,
-                last_included_term: base_term,
+                last_included_index: snap_index,
+                last_included_term: snap_term,
                 membership,
                 data,
             };
@@ -1063,18 +1175,16 @@ impl RaftNode {
     }
 
     async fn update_commit_index(&self) {
-        // Compute the quorum threshold up front, before taking the index/log/state
-        // locks, so we never await on the peer-set lock while holding them (which
-        // could deadlock against an in-flight membership change).
+        // Compute the quorum threshold up front, before taking state/log/index locks.
         let majority = self.cluster_majority().await;
 
-        let log = self.log.read().await;
-        let match_index = self.match_index.read().await;
+        // Canonical lock order: state -> log -> match_index.
         let state = self.state.read().await;
-
         if !matches!(state.state, RaftState::Leader) {
             return;
         }
+        let log = self.log.read().await;
+        let match_index = self.match_index.read().await;
 
         let current_commit = log.get_commit_index();
         let last_log_index = log.last_log_index();
@@ -1101,8 +1211,8 @@ impl RaftNode {
             }
         }
 
-        drop(log);
         drop(match_index);
+        drop(log);
         drop(state);
 
         if let Some(n) = highest_committable {

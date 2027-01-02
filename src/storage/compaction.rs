@@ -41,7 +41,7 @@ impl Compactor {
         let mut files_to_remove = Vec::new();
 
         for sstable_path in &self.levels[level] {
-            let mut sstable = SSTable::open(sstable_path)?;
+            let sstable = SSTable::open(sstable_path)?;
             
             let keys: Vec<_> = sstable.iter().cloned().collect();
             for key in keys {

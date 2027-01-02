@@ -93,8 +93,35 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// Back up `data_dir` into `dest_dir` (created if needed), writing a manifest.
+/// Validate that a manifest relative path stays strictly inside the target directory
+/// (no `..`, no root/prefix components).
+fn validate_rel_path(rel: &str) -> Result<PathBuf, BlockDBError> {
+    let p = Path::new(rel);
+    if p.is_absolute() || rel.is_empty() {
+        return Err(BlockDBError::InvalidData(format!(
+            "invalid backup manifest path '{}'",
+            rel
+        )));
+    }
+    for comp in p.components() {
+        match comp {
+            std::path::Component::Normal(_) => {}
+            _ => {
+                return Err(BlockDBError::InvalidData(format!(
+                    "unsafe path traversal in backup manifest: '{}'",
+                    rel
+                )));
+            }
+        }
+    }
+    Ok(p.to_path_buf())
+}
+
+/// Back up `data_dir` into `dest_dir` (created if needed), writing an fsync'd manifest.
+/// For a live database, prefer `BlockDBHandle::backup_to()` which holds the DB write lock
+/// so the copy is point-in-time consistent.
 pub fn backup(data_dir: &Path, dest_dir: &Path) -> Result<BackupManifest, BlockDBError> {
+    use std::io::Write;
     if !data_dir.is_dir() {
         return Err(BlockDBError::StorageError(format!(
             "data dir '{}' does not exist",
@@ -114,6 +141,9 @@ pub fn backup(data_dir: &Path, dest_dir: &Path) -> Result<BackupManifest, BlockD
         }
         std::fs::copy(&src, &dst)
             .map_err(|e| BlockDBError::StorageError(format!("copy {}: {}", src.display(), e)))?;
+        if let Ok(f) = std::fs::File::open(&dst) {
+            let _ = f.sync_all();
+        }
         let (size, sha256) = sha256_file(&dst)?;
         files.insert(rel.to_string_lossy().to_string(), FileEntry { size, sha256 });
     }
@@ -125,16 +155,34 @@ pub fn backup(data_dir: &Path, dest_dir: &Path) -> Result<BackupManifest, BlockD
     };
     let body = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| BlockDBError::InvalidData(format!("serialize manifest: {}", e)))?;
-    std::fs::write(dest_dir.join(MANIFEST_NAME), body)
-        .map_err(|e| BlockDBError::StorageError(format!("write manifest: {}", e)))?;
+    let manifest_path = dest_dir.join(MANIFEST_NAME);
+    let tmp_path = dest_dir.join("MANIFEST.json.tmp");
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .map_err(|e| BlockDBError::StorageError(format!("create manifest tmp: {}", e)))?;
+        f.write_all(&body)
+            .and_then(|_| f.sync_all())
+            .map_err(|e| BlockDBError::StorageError(format!("write manifest: {}", e)))?;
+    }
+    std::fs::rename(&tmp_path, &manifest_path)
+        .map_err(|e| BlockDBError::StorageError(format!("rename manifest: {}", e)))?;
+    if let Ok(dir) = std::fs::File::open(dest_dir) {
+        let _ = dir.sync_all();
+    }
     Ok(manifest)
 }
 
 /// Verify a backup directory against its manifest. Returns the number of files checked.
+/// Rejects path traversal, hash/size mismatches, and unexpected extra files.
 pub fn verify(backup_dir: &Path) -> Result<usize, BlockDBError> {
     let manifest = read_manifest(backup_dir)?;
     for (rel, entry) in &manifest.files {
-        let path = backup_dir.join(rel);
+        let rel_path = validate_rel_path(rel)?;
+        let path = backup_dir.join(&rel_path);
         let (size, sha256) = sha256_file(&path)?;
         if size != entry.size || sha256 != entry.sha256 {
             return Err(BlockDBError::BlockchainError(format!(
@@ -143,17 +191,30 @@ pub fn verify(backup_dir: &Path) -> Result<usize, BlockDBError> {
             )));
         }
     }
+    // Also reject unexpected files present in the backup directory that aren't in the manifest.
+    let actual_files = list_files(backup_dir)?;
+    for rel in actual_files {
+        let rel_str = rel.to_string_lossy().to_string();
+        if !manifest.files.contains_key(&rel_str) {
+            return Err(BlockDBError::BlockchainError(format!(
+                "unexpected file '{}' in backup not listed in manifest",
+                rel_str
+            )));
+        }
+    }
     Ok(manifest.files.len())
 }
 
-/// Restore a verified backup into `data_dir`. Refuses to overwrite a non-empty
-/// directory unless `force` is set.
+/// Restore a verified backup into `data_dir` via a staging directory so stale files
+/// are never left behind on `force = true` and a mid-restore I/O error never corrupts
+/// the existing directory.
 pub fn restore(backup_dir: &Path, data_dir: &Path, force: bool) -> Result<usize, BlockDBError> {
     let manifest = read_manifest(backup_dir)?;
-    // Verify the backup before trusting it.
+    // Verify the backup (including path traversal and extra-file checks) before trusting it.
     verify(backup_dir)?;
 
-    if data_dir.exists() {
+    let target_exists = data_dir.exists();
+    if target_exists {
         let non_empty = std::fs::read_dir(data_dir)
             .map(|mut r| r.next().is_some())
             .unwrap_or(false);
@@ -164,18 +225,59 @@ pub fn restore(backup_dir: &Path, data_dir: &Path, force: bool) -> Result<usize,
             )));
         }
     }
-    std::fs::create_dir_all(data_dir)
-        .map_err(|e| BlockDBError::StorageError(format!("create target: {}", e)))?;
+
+    // Stage into a clean sibling directory first.
+    let parent = data_dir.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| BlockDBError::StorageError(format!("create target parent: {}", e)))?;
+    let dir_name = data_dir
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "blockdb_data".to_string());
+    let staging = parent.join(format!(".{}.restore.tmp", dir_name));
+    if staging.exists() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    std::fs::create_dir_all(&staging)
+        .map_err(|e| BlockDBError::StorageError(format!("create staging dir: {}", e)))?;
 
     for rel in manifest.files.keys() {
-        let src = backup_dir.join(rel);
-        let dst = data_dir.join(rel);
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent)
+        let rel_path = validate_rel_path(rel)?;
+        let src = backup_dir.join(&rel_path);
+        let dst = staging.join(&rel_path);
+        if let Some(p) = dst.parent() {
+            std::fs::create_dir_all(p)
                 .map_err(|e| BlockDBError::StorageError(format!("mkdir: {}", e)))?;
         }
         std::fs::copy(&src, &dst)
             .map_err(|e| BlockDBError::StorageError(format!("restore {}: {}", rel, e)))?;
+        if let Ok(f) = std::fs::File::open(&dst) {
+            let _ = f.sync_all();
+        }
+    }
+
+    // Atomically swap staging into place (removing stale files cleanly when force=true).
+    if target_exists {
+        let old_backup = parent.join(format!(".{}.old.tmp", dir_name));
+        if old_backup.exists() {
+            let _ = std::fs::remove_dir_all(&old_backup);
+        }
+        std::fs::rename(data_dir, &old_backup)
+            .map_err(|e| BlockDBError::StorageError(format!("move existing data_dir aside: {}", e)))?;
+        if let Err(e) = std::fs::rename(&staging, data_dir) {
+            // Roll back the original directory on failure.
+            let _ = std::fs::rename(&old_backup, data_dir);
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(BlockDBError::StorageError(format!("swap restored dir: {}", e)));
+        }
+        let _ = std::fs::remove_dir_all(&old_backup);
+    } else {
+        std::fs::rename(&staging, data_dir)
+            .map_err(|e| BlockDBError::StorageError(format!("move restored dir into place: {}", e)))?;
+    }
+
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
     }
     Ok(manifest.files.len())
 }

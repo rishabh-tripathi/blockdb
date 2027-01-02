@@ -81,32 +81,22 @@ wait_for_peers() {
 # Function to initialize data directory
 init_data_dir() {
     echo "Initializing data directory: $BLOCKDB_DATA_DIR"
-    mkdir -p "$BLOCKDB_DATA_DIR"
-    chown -R blockdb:blockdb "$BLOCKDB_DATA_DIR"
-    
-    # Create log directory
-    mkdir -p /var/log/blockdb
-    chown -R blockdb:blockdb /var/log/blockdb
+    mkdir -p "$BLOCKDB_DATA_DIR" /var/log/blockdb
+    # Only chown when running as root; non-root containers (e.g. K8s runAsUser: 1000)
+    # rely on fsGroup/initContainers for ownership.
+    if [ "$(id -u)" = "0" ]; then
+        chown -R blockdb:blockdb "$BLOCKDB_DATA_DIR" /var/log/blockdb
+    fi
 }
 
 # Main execution
 case "$1" in
     server)
         echo "Starting BlockDB Server..."
-        
-        # Initialize data directory
         init_data_dir
-        
-        # Create a working copy of the config
         cp "$BLOCKDB_CONFIG" /tmp/blockdb.toml
-        
-        # Update configuration from environment
         update_config /tmp/blockdb.toml
-        
-        # Wait for peers if configured
         wait_for_peers
-        
-        # Start the server
         exec blockdb-server --config /tmp/blockdb.toml
         ;;
     node)
@@ -126,10 +116,11 @@ case "$1" in
         exec /bin/bash
         ;;
     *)
-        echo "Usage: $0 {server|cli|bash}"
-        echo "  server: Start BlockDB server"
-        echo "  cli: Run BlockDB CLI commands"
-        echo "  bash: Start interactive shell"
+        echo "Usage: $0 {server|node|cli|bash}"
+        echo "  server: Start single-node BlockDB server"
+        echo "  node:   Start BlockDB Raft cluster node"
+        echo "  cli:    Run BlockDB CLI commands"
+        echo "  bash:   Start interactive shell"
         exit 1
         ;;
 esac

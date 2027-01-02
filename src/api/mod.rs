@@ -169,14 +169,27 @@ impl BlockDBServer {
     }
 
     pub fn with_auth(db: BlockDBHandle, config: ApiConfig, auth_manager: AuthManager) -> Self {
-        let consent = ConsentStore::new(db.clone());
+        Self::with_auth_and_keyring(db, config, Some(auth_manager), None)
+    }
+
+    /// Construct a server with optional authentication and optional GDPR crypto-shredding keyring.
+    pub fn with_auth_and_keyring(
+        db: BlockDBHandle,
+        config: ApiConfig,
+        auth_manager: Option<AuthManager>,
+        keyring: Option<Arc<crate::gdpr::SubjectKeyring>>,
+    ) -> Self {
+        let consent = match keyring {
+            Some(kr) => ConsentStore::with_keyring(db.clone(), kr),
+            None => ConsentStore::new(db.clone()),
+        };
         let conn_limiter = Arc::new(tokio::sync::Semaphore::new(config.max_connections.max(1)));
         BlockDBServer {
             state: Arc::new(AppState {
                 db,
                 consent,
                 config,
-                auth_manager: Some(Arc::new(RwLock::new(auth_manager))),
+                auth_manager: auth_manager.map(|am| Arc::new(RwLock::new(am))),
                 metrics: Metrics::default(),
                 start_time: std::time::Instant::now(),
                 conn_limiter,
@@ -320,12 +333,22 @@ async fn route(
     match (&method, path) {
         (&Method::OPTIONS, _) => Ok(empty(StatusCode::NO_CONTENT)),
 
-        (&Method::GET, "/health") => handle_health(state).await,
+        (&Method::GET, "/healthz") => Ok(json(
+            StatusCode::OK,
+            &serde_json::json!({
+                "status": "alive",
+                "uptime_secs": state.start_time.elapsed().as_secs()
+            }),
+        )),
+        (&Method::GET, "/health") | (&Method::GET, "/readyz") => handle_health(state).await,
         (&Method::GET, "/metrics") => Ok(handle_metrics(state)),
         (&Method::GET, "/stats") => Ok(handle_stats(state)),
 
         (&Method::POST, "/login") | (&Method::POST, "/auth/login") => {
             handle_login(state, req).await
+        }
+        (&Method::POST, "/logout") | (&Method::POST, "/auth/logout") => {
+            handle_logout(state, req).await
         }
         (&Method::POST, "/users") | (&Method::POST, "/auth/users") => {
             handle_create_user(state, req).await
@@ -338,9 +361,10 @@ async fn route(
         (&Method::POST, "/consent/withdraw") => {
             handle_consent(state, req, ConsentStatus::Withdrawn).await
         }
-        (&Method::GET, "/consent/status") => handle_consent_status(state, query).await,
-        (&Method::GET, "/consent/history") => handle_consent_history(state, query).await,
-        (&Method::GET, "/consent/subject") => handle_consent_subject(state, query).await,
+        (&Method::POST, "/consent/erase") => handle_consent_erase(state, req).await,
+        (&Method::GET, "/consent/status") => handle_consent_status(state, req, query).await,
+        (&Method::GET, "/consent/history") => handle_consent_history(state, req, query).await,
+        (&Method::GET, "/consent/subject") => handle_consent_subject(state, req, query).await,
 
         _ => Ok(error_status(
             StatusCode::NOT_FOUND,
@@ -458,6 +482,21 @@ async fn handle_login(
     }
 }
 
+async fn handle_logout(
+    state: &Arc<AppState>,
+    req: Request<Body>,
+) -> Result<Response<Body>, BlockDBError> {
+    let token = bearer_token(&req)
+        .ok_or(BlockDBError::AuthError(crate::auth::AuthError::InvalidCredentials))?;
+    let auth_manager = state
+        .auth_manager
+        .as_ref()
+        .ok_or_else(|| BlockDBError::ApiError("authentication is not enabled".to_string()))?;
+    let am = auth_manager.read().await;
+    am.logout(&token).map_err(BlockDBError::AuthError)?;
+    Ok(json(StatusCode::OK, &serde_json::json!({ "success": true })))
+}
+
 async fn handle_create_user(
     state: &Arc<AppState>,
     req: Request<Body>,
@@ -466,7 +505,7 @@ async fn handle_create_user(
     let body = read_body(req).await?;
     let request: CreateUserRequest = parse_json(&body)?;
 
-    authenticate(state, token.as_deref(), Permission::CreateUser).await?;
+    let caller_ctx = authenticate(state, token.as_deref(), Permission::CreateUser).await?;
 
     let auth_manager = state
         .auth_manager
@@ -477,10 +516,32 @@ async fn handle_create_user(
         request.permissions.iter().map(|p| p.parse::<Permission>()).collect();
     let permissions =
         permissions.map_err(|_| BlockDBError::InvalidData("invalid permission name".to_string()))?;
+
+    // Prevent privilege escalation: a non-Admin caller with CreateUser can only grant
+    // permissions they already possess themselves.
+    if let Some(ref ctx) = caller_ctx {
+        if !ctx.has_permission(&Permission::Admin) {
+            for perm in &permissions {
+                if !ctx.has_permission(perm) {
+                    return Err(BlockDBError::AuthError(
+                        crate::auth::AuthError::InsufficientPermissions {
+                            required: perm.clone(),
+                            user: ctx.user_id.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
     let permission_set = crate::auth::PermissionSet::from_permissions(permissions);
+    let created_by = caller_ctx
+        .as_ref()
+        .map(|c| c.user_id.clone())
+        .or_else(|| Some("api".to_string()));
 
     let am = auth_manager.write().await;
-    am.create_user(request.username.clone(), &request.password, permission_set, Some("api".to_string()), 0)
+    am.create_user(request.username.clone(), &request.password, permission_set, created_by, 0)
         .map_err(BlockDBError::AuthError)?;
 
     Ok(json(
@@ -599,8 +660,13 @@ async fn handle_consent(
 
 async fn handle_consent_status(
     state: &Arc<AppState>,
+    req: Request<Body>,
     query: &str,
 ) -> Result<Response<Body>, BlockDBError> {
+    if state.config.auth_enabled && state.config.require_auth_for_reads {
+        let token = bearer_token(&req);
+        authenticate(state, token.as_deref(), Permission::Read).await?;
+    }
     let params = parse_query(query);
     let subject = require_param(&params, "subject")?;
     let purpose = require_param(&params, "purpose")?;
@@ -611,8 +677,13 @@ async fn handle_consent_status(
 
 async fn handle_consent_history(
     state: &Arc<AppState>,
+    req: Request<Body>,
     query: &str,
 ) -> Result<Response<Body>, BlockDBError> {
+    if state.config.auth_enabled && state.config.require_auth_for_reads {
+        let token = bearer_token(&req);
+        authenticate(state, token.as_deref(), Permission::Read).await?;
+    }
     let params = parse_query(query);
     let subject = require_param(&params, "subject")?;
     let purpose = require_param(&params, "purpose")?;
@@ -623,13 +694,44 @@ async fn handle_consent_history(
 
 async fn handle_consent_subject(
     state: &Arc<AppState>,
+    req: Request<Body>,
     query: &str,
 ) -> Result<Response<Body>, BlockDBError> {
+    if state.config.auth_enabled && state.config.require_auth_for_reads {
+        let token = bearer_token(&req);
+        authenticate(state, token.as_deref(), Permission::Read).await?;
+    }
     let params = parse_query(query);
     let subject = require_param(&params, "subject")?;
 
     let states = state.consent.list_for_subject(subject).await?;
     Ok(json(StatusCode::OK, &serde_json::json!({ "success": true, "consents": states })))
+}
+
+async fn handle_consent_erase(
+    state: &Arc<AppState>,
+    req: Request<Body>,
+) -> Result<Response<Body>, BlockDBError> {
+    let token = bearer_token(&req);
+    let body = read_body(req).await?;
+    if state.config.auth_enabled {
+        authenticate(state, token.as_deref(), Permission::Delete).await?;
+    }
+    #[derive(Deserialize)]
+    struct EraseReq {
+        subject_id: String,
+    }
+    let r: EraseReq = parse_json(&body)?;
+    if !state.consent.erasure_enabled() {
+        return Err(BlockDBError::ApiError(
+            "GDPR crypto-shredding is not enabled (set BLOCKDB_MASTER_KEY)".to_string(),
+        ));
+    }
+    let erased = state.consent.erase_subject(&r.subject_id)?;
+    Ok(json(
+        StatusCode::OK,
+        &serde_json::json!({ "success": true, "subject_id": r.subject_id, "erased": erased }),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -640,15 +742,15 @@ async fn authenticate(
     state: &Arc<AppState>,
     token: Option<&str>,
     required: Permission,
-) -> Result<(), BlockDBError> {
+) -> Result<Option<crate::auth::AuthContext>, BlockDBError> {
     if !state.config.auth_enabled {
-        return Ok(());
+        return Ok(None);
     }
 
     let auth_manager = state
         .auth_manager
         .as_ref()
-        .ok_or_else(|| BlockDBError::AuthError(crate::auth::AuthError::InvalidCredentials))?;
+        .ok_or(BlockDBError::AuthError(crate::auth::AuthError::InvalidCredentials))?;
 
     let token = token.ok_or_else(|| {
         state.metrics.auth_failures_total.fetch_add(1, Ordering::Relaxed);
@@ -673,7 +775,7 @@ async fn authenticate(
             },
         ));
     }
-    Ok(())
+    Ok(Some(ctx))
 }
 
 // ---------------------------------------------------------------------------
@@ -688,18 +790,23 @@ fn bearer_token(req: &Request<Body>) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+/// Read an HTTP body incrementally while enforcing `MAX_BODY_BYTES` before buffering
+/// the whole payload (prevents unbounded memory DoS).
 async fn read_body(req: Request<Body>) -> Result<Vec<u8>, BlockDBError> {
-    let body = req.into_body();
-    let bytes = hyper::body::to_bytes(body)
-        .await
-        .map_err(|e| BlockDBError::ApiError(format!("failed to read body: {}", e)))?;
-    if bytes.len() > MAX_BODY_BYTES {
-        return Err(BlockDBError::InvalidData(format!(
-            "request body exceeds {} bytes",
-            MAX_BODY_BYTES
-        )));
+    use hyper::body::HttpBody;
+    let mut body = req.into_body();
+    let mut buf = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.map_err(|e| BlockDBError::ApiError(format!("failed to read body: {}", e)))?;
+        if buf.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
+            return Err(BlockDBError::InvalidData(format!(
+                "request body exceeds {} bytes",
+                MAX_BODY_BYTES
+            )));
+        }
+        buf.extend_from_slice(&chunk);
     }
-    Ok(bytes.to_vec())
+    Ok(buf)
 }
 
 fn parse_json<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, BlockDBError> {
@@ -811,6 +918,10 @@ fn error_status(status: StatusCode, message: &str) -> Response<Body> {
 
 fn error_response(err: &BlockDBError) -> Response<Body> {
     let status = match err {
+        BlockDBError::AuthError(
+            crate::auth::AuthError::InsufficientPermissions { .. }
+            | crate::auth::AuthError::PermissionDenied { .. },
+        ) => StatusCode::FORBIDDEN,
         BlockDBError::AuthError(_) => StatusCode::UNAUTHORIZED,
         BlockDBError::DuplicateKey(_) => StatusCode::CONFLICT,
         BlockDBError::InvalidData(_) => StatusCode::BAD_REQUEST,
@@ -818,6 +929,7 @@ fn error_response(err: &BlockDBError) -> Response<Body> {
     };
     if status == StatusCode::INTERNAL_SERVER_ERROR {
         error!("request failed: {}", err);
+        return error_status(status, "internal server error");
     }
     error_status(status, &err.to_string())
 }

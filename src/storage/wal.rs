@@ -1,5 +1,6 @@
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Write, Seek, SeekFrom};
+use std::time::{Duration, Instant};
 use crate::storage::Record;
 
 /// Per-record framing: [payload_len: u32 BE][crc32: u32 BE][payload: bincode(Record)].
@@ -12,8 +13,7 @@ const WAL_RECORD_HEADER_SIZE: u64 = 8;
 pub enum SyncMode {
     /// Call `fsync` after every append. Acknowledged writes survive power loss.
     Always,
-    /// Only flush to the OS page cache on append; rely on periodic `sync()` calls.
-    /// Higher throughput, but the last writes can be lost on power loss.
+    /// Fsync periodically at the configured interval (and on flush/drop).
     Periodic,
 }
 
@@ -23,6 +23,17 @@ pub struct WriteAheadLog {
     path: String,
     offset: u64,
     sync_mode: SyncMode,
+    sync_interval: Duration,
+    last_sync: Instant,
+    dirty: bool,
+}
+
+impl Drop for WriteAheadLog {
+    fn drop(&mut self) {
+        if self.dirty {
+            let _ = self.file.sync_all();
+        }
+    }
 }
 
 impl WriteAheadLog {
@@ -31,12 +42,20 @@ impl WriteAheadLog {
     }
 
     pub fn with_sync_mode(data_dir: &str, sync_mode: SyncMode) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::with_sync_interval(data_dir, sync_mode, Duration::from_millis(1000))
+    }
+
+    pub fn with_sync_interval(
+        data_dir: &str,
+        sync_mode: SyncMode,
+        sync_interval: Duration,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let path = format!("{}/wal.log", data_dir);
 
         let file = OpenOptions::new()
             .create(true)
             .read(true)
-            .write(true)
+            
             .append(true)
             .open(&path)?;
 
@@ -47,6 +66,9 @@ impl WriteAheadLog {
             path,
             offset,
             sync_mode,
+            sync_interval,
+            last_sync: Instant::now(),
+            dirty: false,
         })
     }
 
@@ -61,9 +83,21 @@ impl WriteAheadLog {
         self.file.write_all(&crc.to_be_bytes())?;
         self.file.write_all(&serialized)?;
         self.file.flush()?;
+        self.dirty = true;
 
-        if self.sync_mode == SyncMode::Always {
-            self.file.sync_data()?;
+        match self.sync_mode {
+            SyncMode::Always => {
+                self.file.sync_all()?;
+                self.last_sync = Instant::now();
+                self.dirty = false;
+            }
+            SyncMode::Periodic => {
+                if self.last_sync.elapsed() >= self.sync_interval {
+                    self.file.sync_all()?;
+                    self.last_sync = Instant::now();
+                    self.dirty = false;
+                }
+            }
         }
 
         self.offset += WAL_RECORD_HEADER_SIZE + serialized.len() as u64;
@@ -72,9 +106,10 @@ impl WriteAheadLog {
     }
 
     /// Replay the log, returning every intact record. A torn or corrupt tail record
-    /// (partial write from a crash) is treated as end-of-log rather than an error, so
-    /// recovery never fails because of an interrupted final append.
-    pub fn recover(&self) -> Result<Vec<Record>, Box<dyn std::error::Error>> {
+    /// (partial write from a crash) is truncated from disk so subsequent appends never
+    /// land after corrupt bytes (which would otherwise lose post-crash writes on the
+    /// next restart).
+    pub fn recover(&mut self) -> Result<Vec<Record>, Box<dyn std::error::Error>> {
         let file = File::open(&self.path)?;
         let file_len = file.metadata()?.len();
         let mut reader = BufReader::new(file);
@@ -117,6 +152,13 @@ impl WriteAheadLog {
             position += WAL_RECORD_HEADER_SIZE + record_size as u64;
         }
 
+        if position < file_len {
+            // Truncate torn tail bytes so future appends land at the valid boundary.
+            self.file.set_len(position)?;
+            self.file.sync_all()?;
+            self.offset = position;
+        }
+
         Ok(records)
     }
 
@@ -127,12 +169,16 @@ impl WriteAheadLog {
         self.file.seek(SeekFrom::Start(0))?;
         self.file.sync_all()?;
         self.offset = 0;
+        self.dirty = false;
+        self.last_sync = Instant::now();
         Ok(())
     }
 
     pub fn sync(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         self.file.flush()?;
         self.file.sync_all()?;
+        self.dirty = false;
+        self.last_sync = Instant::now();
         Ok(())
     }
 
@@ -207,7 +253,7 @@ mod tests {
         f.write_all(b"short").unwrap(); // but only 5 bytes follow
         f.sync_all().unwrap();
 
-        let wal = WriteAheadLog::new(&path).unwrap();
+        let mut wal = WriteAheadLog::new(&path).unwrap();
         let recovered = wal.recover().unwrap();
         assert_eq!(recovered.len(), 1, "torn tail frame must be skipped");
         assert_eq!(recovered[0].sequence_number, 1);

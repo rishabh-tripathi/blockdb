@@ -89,12 +89,16 @@ impl BlockDB {
         };
 
         let memtable = Arc::new(RwLock::new(memtable::MemTable::new()));
-        let wal = Arc::new(Mutex::new(wal::WriteAheadLog::with_sync_mode(
+        let wal = Arc::new(Mutex::new(wal::WriteAheadLog::with_sync_interval(
             &config.data_dir,
             sync_mode,
+            std::time::Duration::from_millis(config.wal_sync_interval_ms.max(1)),
         )?));
         let sstables = Arc::new(RwLock::new(Vec::new()));
-        let blockchain = Arc::new(Mutex::new(blockchain::BlockChain::new(&config.data_dir)?));
+        let blockchain = Arc::new(Mutex::new(blockchain::BlockChain::with_batch_size(
+            &config.data_dir,
+            config.blockchain_batch_size,
+        )?));
         let sequence_counter = Arc::new(Mutex::new(0));
 
         let db = BlockDB {
@@ -128,21 +132,14 @@ impl BlockDB {
         let mut max_sequence = 0u64;
         for path in sstable_files {
             let path_str = path.to_string_lossy().to_string();
-            match sstable::SSTable::open(&path_str) {
-                Ok(mut table) => {
-                    // Track the highest sequence number so new writes continue the sequence.
-                    let keys: Vec<Vec<u8>> = table.iter().cloned().collect();
-                    for key in keys {
-                        if let Ok(Some(record)) = table.get(&key) {
-                            max_sequence = max_sequence.max(record.sequence_number);
-                        }
-                    }
-                    sstables.push(table);
-                }
-                Err(e) => {
-                    eprintln!("Warning: skipping unreadable SSTable {}: {}", path_str, e);
+            let table = sstable::SSTable::open(&path_str)?;
+            // Track the highest sequence number so new writes continue the sequence.
+            for key in table.iter() {
+                if let Ok(Some(record)) = table.get(key) {
+                    max_sequence = max_sequence.max(record.sequence_number);
                 }
             }
+            sstables.push(table);
         }
 
         if max_sequence > 0 {
@@ -154,15 +151,21 @@ impl BlockDB {
     }
 
     fn recover_from_wal(&self) -> Result<(), Box<dyn std::error::Error>> {
-        let wal = self.wal.lock().unwrap();
-        let records = wal.recover()?;
+        let records = {
+            let mut wal = self.wal.lock().unwrap();
+            wal.recover()?
+        };
 
         if !records.is_empty() {
             let mut memtable = self.memtable.write().unwrap();
+            let mut blockchain = self.blockchain.lock().unwrap();
             let mut max_sequence = 0u64;
 
             for record in records {
                 max_sequence = max_sequence.max(record.sequence_number);
+                // Re-feed unsealed WAL records into the blockchain so they are not lost
+                // from the audit trail on crash recovery.
+                blockchain.add_record(record.clone())?;
                 memtable.insert(record);
             }
 
@@ -183,11 +186,11 @@ impl BlockDB {
             }
         }
 
-        // Check SSTables
+        // Check SSTables (read-only lock; SSTable::get uses positioned I/O)
         {
-            let mut sstables = self.sstables.write().unwrap();
-            for sstable in sstables.iter_mut().rev() {
-                if sstable.get(key)?.is_some() {
+            let sstables = self.sstables.read().unwrap();
+            for sstable in sstables.iter().rev() {
+                if sstable.contains_key(key) {
                     return Ok(true);
                 }
             }
@@ -207,7 +210,7 @@ impl BlockDB {
 
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_millis() as u64;
 
         let sequence_number = {
@@ -219,8 +222,8 @@ impl BlockDB {
         let mut hasher = Sha256::new();
         hasher.update(key);
         hasher.update(value);
-        hasher.update(&timestamp.to_be_bytes());
-        hasher.update(&sequence_number.to_be_bytes());
+        hasher.update(timestamp.to_be_bytes());
+        hasher.update(sequence_number.to_be_bytes());
         let hash = hasher.finalize().to_vec();
 
         let record = Record {
@@ -266,8 +269,8 @@ impl BlockDB {
         }
 
         {
-            let mut sstables = self.sstables.write().unwrap();
-            for sstable in sstables.iter_mut().rev() {
+            let sstables = self.sstables.read().unwrap();
+            for sstable in sstables.iter().rev() {
                 if let Some(record) = sstable.get(key)? {
                     return Ok(Some(record.value));
                 }
@@ -280,21 +283,17 @@ impl BlockDB {
     /// Return every key/value pair whose key starts with `prefix`, gathered across
     /// the memtable and all SSTables, sorted ascending by key. Used by higher layers
     /// (e.g. the consent event log) that need range scans over an append-only keyspace.
+    #[allow(clippy::type_complexity)]
     pub fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Box<dyn std::error::Error>> {
         let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
 
         // SSTables first (oldest to newest) so newer data overrides on key collisions.
         {
-            let mut sstables = self.sstables.write().unwrap();
-            for sstable in sstables.iter_mut() {
-                let keys: Vec<Vec<u8>> = sstable
-                    .iter()
-                    .filter(|k| k.starts_with(prefix))
-                    .cloned()
-                    .collect();
-                for key in keys {
-                    if let Some(record) = sstable.get(&key)? {
-                        merged.insert(key, record.value);
+            let sstables = self.sstables.read().unwrap();
+            for sstable in sstables.iter() {
+                for key in sstable.iter().filter(|k| k.starts_with(prefix)) {
+                    if let Some(record) = sstable.get(key)? {
+                        merged.insert(key.clone(), record.value);
                     }
                 }
             }
@@ -314,27 +313,32 @@ impl BlockDB {
     }
 
     fn flush_memtable(&self) -> Result<(), Box<dyn std::error::Error>> {
-        let memtable = {
-            let mut memtable_guard = self.memtable.write().unwrap();
-            let old_memtable = std::mem::replace(&mut *memtable_guard, memtable::MemTable::new());
-            old_memtable
+        // Hold a write guard on memtable while writing the SSTable so records never
+        // disappear from live reads if SSTable creation fails.
+        let sstable = {
+            let memtable_guard = self.memtable.read().unwrap();
+            if memtable_guard.is_empty() {
+                return Ok(());
+            }
+            let sstable_path = format!(
+                "{}/sstable_{:020}.sst",
+                self.config.data_dir,
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            );
+            sstable::SSTable::create_from_memtable(&sstable_path, &memtable_guard)?
         };
 
-        if memtable.is_empty() {
-            return Ok(());
-        }
-
-        let sstable_path = format!("{}/sstable_{}.sst",
-            self.config.data_dir,
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
-        );
-
-        // 1. Write and fsync the SSTable so the flushed records are durable on disk.
-        let sstable = sstable::SSTable::create_from_memtable(&sstable_path, &memtable)?;
-
+        // 1. Expose the durable SSTable before clearing the memtable.
         {
             let mut sstables = self.sstables.write().unwrap();
             sstables.push(sstable);
+        }
+        {
+            let mut memtable_guard = self.memtable.write().unwrap();
+            *memtable_guard = memtable::MemTable::new();
         }
 
         // 2. Seal any pending blockchain records so the immutable audit trail is
@@ -372,14 +376,13 @@ impl BlockDB {
 
         // Collect every record across all current SSTables (dedup by key via BTreeMap).
         let (merged, old_paths): (BTreeMap<Vec<u8>, Record>, Vec<String>) = {
-            let mut sstables = self.sstables.write().unwrap();
+            let sstables = self.sstables.read().unwrap();
             let mut merged = BTreeMap::new();
             let mut old_paths = Vec::new();
-            for table in sstables.iter_mut() {
-                let keys: Vec<Vec<u8>> = table.iter().cloned().collect();
-                for key in keys {
-                    if let Some(record) = table.get(&key)? {
-                        merged.insert(key, record);
+            for table in sstables.iter() {
+                for key in table.iter() {
+                    if let Some(record) = table.get(key)? {
+                        merged.insert(key.clone(), record);
                     }
                 }
                 old_paths.push(table.path().to_string());
@@ -391,14 +394,19 @@ impl BlockDB {
             return Ok(());
         }
 
-        // Materialize the merged records into a temporary memtable and write one SSTable.
+        // Materialize the merged records into a temporary memtable and write one SSTable
+        // using the same `sstable_<nanos>.sst` naming convention so lexical order is preserved.
         let mut merged_memtable = memtable::MemTable::new();
         for (_key, record) in merged {
             merged_memtable.insert(record);
         }
-        let compacted_path = format!("{}/compacted_{}.sst",
+        let compacted_path = format!(
+            "{}/sstable_{:020}.sst",
             self.config.data_dir,
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
         );
         let compacted = sstable::SSTable::create_from_memtable(&compacted_path, &merged_memtable)?;
 
@@ -410,6 +418,9 @@ impl BlockDB {
         }
         for path in old_paths {
             let _ = std::fs::remove_file(path);
+        }
+        if let Ok(dir) = std::fs::File::open(&self.config.data_dir) {
+            let _ = dir.sync_all();
         }
 
         Ok(())

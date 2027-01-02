@@ -116,11 +116,11 @@ fn build_cluster(n: usize, hub: &Arc<Hub>) -> Vec<Node> {
         );
         config.heartbeat_interval = Duration::from_millis(40);
         config.election_timeout = Duration::from_millis(160);
-        for j in 0..n {
+        for (j, peer_id) in ids.iter().enumerate() {
             if i != j {
                 config.add_peer(
-                    NodeId::from_string(ids[j].clone()),
-                    NodeAddress::new(ids[j].clone(), 0),
+                    NodeId::from_string(peer_id.clone()),
+                    NodeAddress::new(peer_id.clone(), 0),
                 );
             }
         }

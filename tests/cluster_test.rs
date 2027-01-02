@@ -174,7 +174,15 @@ async fn test_append_only_conflict_across_cluster() {
 
 // ---- Security / auth tests ----
 
-use hyper::{Body, Client, Request, StatusCode};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::{Request, StatusCode};
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
+
+fn http_client() -> Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>> {
+    Client::builder(TokioExecutor::new()).build_http()
+}
 
 /// POST a JSON body to a node, optionally with an `Authorization: Bearer` token and
 /// an `x-cluster-auth` secret header. Returns the HTTP status.
@@ -193,8 +201,8 @@ async fn post(
     if let Some(s) = cluster_secret {
         builder = builder.header("x-cluster-auth", s);
     }
-    let req = builder.body(Body::from(body.to_string())).unwrap();
-    Client::new().request(req).await.unwrap().status()
+    let req = builder.body(Full::new(Bytes::from(body.to_string()))).unwrap();
+    http_client().request(req).await.unwrap().status()
 }
 
 async fn get_status(port: u16, path: &str, bearer: Option<&str>) -> StatusCode {
@@ -203,8 +211,8 @@ async fn get_status(port: u16, path: &str, bearer: Option<&str>) -> StatusCode {
     if let Some(t) = bearer {
         builder = builder.header("authorization", format!("Bearer {}", t));
     }
-    let req = builder.body(Body::empty()).unwrap();
-    Client::new().request(req).await.unwrap().status()
+    let req = builder.body(Full::new(Bytes::new())).unwrap();
+    http_client().request(req).await.unwrap().status()
 }
 
 #[tokio::test]
@@ -313,18 +321,18 @@ async fn test_health_and_metrics_endpoints() {
 
     // /health is open and reports healthy once a leader exists.
     let uri = format!("http://127.0.0.1:{}/health", port);
-    let resp = Client::new().get(uri.parse().unwrap()).await.unwrap();
+    let resp = http_client().get(uri.parse().unwrap()).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["status"], "healthy");
     assert_eq!(v["has_leader"], true);
 
     // /metrics is open and exposes Prometheus counters.
     let uri = format!("http://127.0.0.1:{}/metrics", port);
-    let resp = Client::new().get(uri.parse().unwrap()).await.unwrap();
+    let resp = http_client().get(uri.parse().unwrap()).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
     let text = String::from_utf8_lossy(&body);
     assert!(text.contains("blockdb_cluster_kv_writes_total"));
     assert!(text.contains("blockdb_cluster_is_leader 1"));
@@ -426,16 +434,16 @@ async fn test_consent_endpoints_over_http() {
     let body = r#"{"subject_id":"bob","purpose":"analytics"}"#;
     let req = Request::post(&uri)
         .header("content-type", "application/json")
-        .body(Body::from(body))
+        .body(Full::new(Bytes::from(body)))
         .unwrap();
-    let resp = Client::new().request(req).await.unwrap();
+    let resp = http_client().request(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
     // GET /consent/status reflects the grant.
     let uri = format!("http://127.0.0.1:{}/consent/status?subject=bob&purpose=analytics", port);
-    let resp = Client::new().get(uri.parse().unwrap()).await.unwrap();
+    let resp = http_client().get(uri.parse().unwrap()).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let b = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+    let b = resp.into_body().collect().await.unwrap().to_bytes();
     let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
     assert_eq!(v["state"]["status"], "Granted");
 }

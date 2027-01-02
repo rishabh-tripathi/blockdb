@@ -42,8 +42,8 @@ RUN apt-get update && apt-get install -y \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Create blockdb user
-RUN groupadd -r blockdb && useradd -r -g blockdb blockdb
+# Create blockdb user with fixed UID/GID 1000 (matches Kubernetes securityContext)
+RUN groupadd -g 1000 -r blockdb && useradd -u 1000 -r -g blockdb blockdb
 
 # Create directories
 RUN mkdir -p /var/lib/blockdb /var/log/blockdb /etc/blockdb && \
@@ -64,12 +64,12 @@ RUN chmod +x /usr/local/bin/entrypoint.sh
 # Set user
 USER blockdb
 
-# Health check
+# Health check (liveness endpoint; safe during leader elections)
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD curl -f http://localhost:8080/health || exit 1
+    CMD curl -fsS http://localhost:8080/healthz || exit 1
 
-# Expose ports
-EXPOSE 8080 9090
+# Expose HTTP/metrics/Raft port
+EXPOSE 8080
 
 # Set work directory
 WORKDIR /var/lib/blockdb

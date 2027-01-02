@@ -172,8 +172,9 @@ impl AuthManager {
     }
 
     /// Durably write the current identities + permissions. No-op when not persistent.
-    /// Clones under read locks then writes outside them (atomic temp-file + rename).
+    /// Clones under read locks then writes outside them (atomic temp-file + 0600 + fsync + rename).
     fn persist(&self) {
+        use std::io::Write;
         let path = match &self.persist_path {
             Some(p) => p.clone(),
             None => return,
@@ -186,13 +187,33 @@ impl AuthManager {
         let bytes = match bincode::serialize(&snapshot) {
             Ok(b) => b,
             Err(e) => {
-                eprintln!("failed to serialize auth state: {}", e);
+                tracing::error!(error = %e, "failed to serialize auth state");
                 return;
             }
         };
         let tmp = path.with_extension("bin.tmp");
-        if let Err(e) = std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, &path)) {
-            eprintln!("failed to persist auth state to {:?}: {}", path, e);
+        let write_res: std::io::Result<()> = (|| {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, &path)?;
+            if let Some(parent) = path.parent() {
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            tracing::error!(path = %path.display(), error = %e, "failed to persist auth state");
         }
     }
 
@@ -295,7 +316,7 @@ impl AuthManager {
                 .find_identity_mut(user_id)
                 .ok_or_else(|| AuthError::UserNotFound(user_id.to_string()))?;
 
-            // Check if account is locked due to failed attempts
+            // Check if account is locked due to failed attempts (with automatic TTL unlock).
             if identity.should_lock_account(self.config.max_failed_attempts) {
                 return Err(AuthError::InvalidCredentials);
             }
@@ -336,9 +357,12 @@ impl AuthManager {
         let session_duration_secs = self.config.session_duration_hours * 3600;
         let auth_context = AuthContext::new(user_id.to_string(), permissions.get_permissions(), session_duration_secs);
 
-        // Store active session
+        // Store active session (and prune expired sessions opportunistically to bound memory).
         {
             let mut sessions = self.active_sessions.write().unwrap();
+            if sessions.len() > 1024 {
+                sessions.retain(|_, ctx| !ctx.is_expired());
+            }
             sessions.insert(auth_context.session_id.clone(), auth_context.clone());
         }
 
@@ -350,16 +374,41 @@ impl AuthManager {
             return Err(AuthError::CryptographicError("Authentication is disabled".to_string()));
         }
 
-        let sessions = self.active_sessions.read().unwrap();
-        let auth_context = sessions
-            .get(session_id)
-            .ok_or_else(|| AuthError::SessionNotFound(session_id.to_string()))?;
+        let mut auth_context = {
+            let sessions = self.active_sessions.read().unwrap();
+            sessions
+                .get(session_id)
+                .cloned()
+                .ok_or_else(|| AuthError::SessionNotFound(session_id.to_string()))?
+        };
 
         if auth_context.is_expired() {
             return Err(AuthError::TokenExpired);
         }
 
-        Ok(auth_context.clone())
+        // Live revocation check: a revoked or suspended user loses access immediately
+        // instead of waiting for session expiry.
+        {
+            let chain = self.identity_chain.read().unwrap();
+            let identity = chain
+                .find_identity(&auth_context.user_id)
+                .ok_or(AuthError::InvalidCredentials)?;
+            if !identity.is_active() || identity.is_suspended() {
+                return Err(AuthError::InvalidCredentials);
+            }
+        }
+
+        // Refresh permissions from the live permission table so revocations apply immediately.
+        {
+            let user_perms = self.user_permissions.read().unwrap();
+            let live_perms = user_perms
+                .get(&auth_context.user_id)
+                .map(|ps| ps.get_permissions())
+                .unwrap_or_default();
+            auth_context.permissions = live_perms;
+        }
+
+        Ok(auth_context)
     }
 
     pub fn logout(&self, session_id: &str) -> Result<(), AuthError> {
@@ -429,7 +478,7 @@ impl AuthManager {
             let mut user_perms = self.user_permissions.write().unwrap();
             let permissions = user_perms
                 .entry(target_user.to_string())
-                .or_insert_with(PermissionSet::new);
+                .or_default();
             permissions.add_permission(permission.clone());
         }
 
@@ -593,6 +642,7 @@ impl AuthManager {
 /// Generate a strong random password that satisfies the default strength policy
 /// (upper, lower, digit, special), 24 characters of CSPRNG output.
 pub fn generate_secure_password() -> String {
+    use rand::rngs::OsRng;
     use rand::Rng;
     const UPPER: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ";
     const LOWER: &[u8] = b"abcdefghijkmnpqrstuvwxyz";
@@ -600,7 +650,7 @@ pub fn generate_secure_password() -> String {
     const SPECIAL: &[u8] = b"!@#$%^&*()-_=+";
     const ALL: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$%^&*()-_=+";
 
-    let mut rng = rand::thread_rng();
+    let mut rng = OsRng;
     let mut pw: Vec<u8> = Vec::with_capacity(24);
     // Guarantee at least one of each required class.
     pw.push(UPPER[rng.gen_range(0..UPPER.len())]);
@@ -615,7 +665,7 @@ pub fn generate_secure_password() -> String {
         let j = rng.gen_range(0..=i);
         pw.swap(i, j);
     }
-    String::from_utf8(pw).unwrap_or_else(|_| "ChangeMe!23456789".to_string())
+    String::from_utf8(pw).expect("ASCII password bytes are always valid UTF-8")
 }
 
 #[cfg(test)]

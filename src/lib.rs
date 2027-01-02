@@ -3,7 +3,6 @@ pub mod api;
 pub mod error;
 pub mod consensus;
 pub mod transaction;
-pub mod distributed;
 pub mod auth;
 pub mod consent;
 pub mod gdpr;
@@ -14,15 +13,13 @@ pub mod cluster;
 pub use storage::{BlockDB, BlockDBConfig, Record};
 pub use api::{BlockDBServer, ApiConfig};
 pub use error::BlockDBError;
-pub use distributed::{DistributedBlockDB, DistributedBlockDBConfig};
-pub use transaction::{TransactionManager, TransactionId, Operation};
+pub use transaction::Operation;
 pub use consensus::{NodeId, NodeAddress, ClusterConfig};
-pub use auth::{AuthManager, AuthContext, AuthError, Permission, PermissionSet, CryptoIdentity, AuthenticatedDistributedBlockDB};
+pub use auth::{AuthManager, AuthContext, AuthError, Permission, PermissionSet, CryptoIdentity};
 pub use consent::{ConsentStore, ConsentEvent, ConsentState, ConsentStatus};
 pub use cluster::ClusterNode;
 
-use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 #[derive(Clone)]
 pub struct BlockDBHandle {
@@ -38,38 +35,101 @@ impl BlockDBHandle {
     }
 
     pub async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), BlockDBError> {
-        // Take the write lock so the append-only existence check and the insert
-        // happen atomically; a read lock would let two concurrent puts of the same
-        // key both pass the "does not exist" check and violate the invariant.
-        let db = self.db.write().await;
-        db.put(key, value)?;
-        Ok(())
+        // Offload blocking WAL/SSTable/fsync disk I/O to Tokio's blocking pool while
+        // holding the write lock so append-only existence check + insert are atomic.
+        let db = self.db.clone();
+        let key = key.to_vec();
+        let value = value.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let guard = db.write().map_err(|_| {
+                BlockDBError::StorageError("database lock poisoned".to_string())
+            })?;
+            guard.put(&key, &value).map_err(BlockDBError::from)
+        })
+        .await
+        .map_err(|e| BlockDBError::StorageError(format!("blocking task failed: {}", e)))?
     }
 
     pub async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, BlockDBError> {
-        let db = self.db.read().await;
-        db.get(key).map_err(BlockDBError::from)
+        let db = self.db.clone();
+        let key = key.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let guard = db.read().map_err(|_| {
+                BlockDBError::StorageError("database lock poisoned".to_string())
+            })?;
+            guard.get(&key).map_err(BlockDBError::from)
+        })
+        .await
+        .map_err(|e| BlockDBError::StorageError(format!("blocking task failed: {}", e)))?
     }
 
     pub async fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, BlockDBError> {
-        let db = self.db.read().await;
-        db.scan_prefix(prefix).map_err(BlockDBError::from)
+        let db = self.db.clone();
+        let prefix = prefix.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let guard = db.read().map_err(|_| {
+                BlockDBError::StorageError("database lock poisoned".to_string())
+            })?;
+            guard.scan_prefix(&prefix).map_err(BlockDBError::from)
+        })
+        .await
+        .map_err(|e| BlockDBError::StorageError(format!("blocking task failed: {}", e)))?
     }
 
     pub async fn verify_integrity(&self) -> Result<bool, BlockDBError> {
-        let db = self.db.read().await;
-        db.verify_integrity().map_err(BlockDBError::from)
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || {
+            let guard = db.read().map_err(|_| {
+                BlockDBError::StorageError("database lock poisoned".to_string())
+            })?;
+            guard.verify_integrity().map_err(BlockDBError::from)
+        })
+        .await
+        .map_err(|e| BlockDBError::StorageError(format!("blocking task failed: {}", e)))?
     }
 
     pub async fn force_flush(&self) -> Result<(), BlockDBError> {
-        let db = self.db.write().await;
-        db.force_flush_memtable().map_err(BlockDBError::from)
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || {
+            let guard = db.write().map_err(|_| {
+                BlockDBError::StorageError("database lock poisoned".to_string())
+            })?;
+            guard.force_flush_memtable().map_err(BlockDBError::from)
+        })
+        .await
+        .map_err(|e| BlockDBError::StorageError(format!("blocking task failed: {}", e)))?
     }
 
     /// Flush all data in the database (dangerous - clears everything)
     pub async fn flush_all(&self) -> Result<(), BlockDBError> {
-        let db = self.db.write().await;
-        db.flush_all().map_err(BlockDBError::from)
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || {
+            let guard = db.write().map_err(|_| {
+                BlockDBError::StorageError("database lock poisoned".to_string())
+            })?;
+            guard.flush_all().map_err(BlockDBError::from)
+        })
+        .await
+        .map_err(|e| BlockDBError::StorageError(format!("blocking task failed: {}", e)))?
+    }
+
+    /// Take a point-in-time consistent backup by holding the write lock (quiescing
+    /// concurrent writes, flushes, and compactions) while copying data files.
+    pub async fn backup_to(
+        &self,
+        data_dir: std::path::PathBuf,
+        dest_dir: std::path::PathBuf,
+    ) -> Result<crate::backup::BackupManifest, BlockDBError> {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || {
+            let guard = db.write().map_err(|_| {
+                BlockDBError::StorageError("database lock poisoned".to_string())
+            })?;
+            let _ = guard.force_flush_memtable();
+            crate::backup::backup(&data_dir, &dest_dir)
+        })
+        .await
+        .map_err(|e| BlockDBError::StorageError(format!("blocking task failed: {}", e)))?
     }
 }
 

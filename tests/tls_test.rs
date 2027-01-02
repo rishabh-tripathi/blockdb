@@ -119,6 +119,7 @@ async fn test_cluster_serves_tls_with_auth() {
             cert_path: cert_path.to_string_lossy().to_string(),
             key_path: key_path.to_string_lossy().to_string(),
         }),
+        master_key: None,
     };
 
     let node = ClusterNode::new_secure(cluster_config, storage_config, security).unwrap();
@@ -169,3 +170,235 @@ async fn test_cluster_serves_tls_with_auth() {
     let (ok, _code) = curl(&["-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "3", &http_url]).await;
     assert!(!ok, "plaintext HTTP against a TLS listener should fail");
 }
+
+async fn openssl_available() -> bool {
+    Command::new("openssl")
+        .arg("version")
+        .output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_three_node_tls_cluster_election_and_forwarding() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
+    if !curl_available().await || !openssl_available().await {
+        eprintln!("curl or openssl not available; skipping 3-node TLS cluster test");
+        return;
+    }
+
+    // Generate a test CA and a CA-signed leaf cert (CA:FALSE, IP:127.0.0.1 SAN)
+    // so rustls-webpki verifies peer TLS connections on outbound Raft RPCs and
+    // leader forwarding without rejecting CA-as-end-entity.
+    let certs_dir = TempDir::new().unwrap();
+    let ca_key = certs_dir.path().join("ca-key.pem");
+    let ca_cert = certs_dir.path().join("ca-cert.pem");
+    let leaf_key = certs_dir.path().join("leaf-key.pem");
+    let leaf_csr = certs_dir.path().join("leaf.csr");
+    let leaf_cert = certs_dir.path().join("leaf-cert.pem");
+    let ext_file = certs_dir.path().join("leaf.ext");
+    let cert_path = certs_dir.path().join("fullchain.pem");
+
+    std::fs::write(
+        &ext_file,
+        "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n",
+    )
+    .unwrap();
+
+    let gen_ca = Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=BlockDB Test CA",
+            "-keyout",
+            &ca_key.to_string_lossy(),
+            "-out",
+            &ca_cert.to_string_lossy(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        gen_ca.status.success(),
+        "openssl CA generation failed: {}",
+        String::from_utf8_lossy(&gen_ca.stderr)
+    );
+
+    let gen_csr = Command::new("openssl")
+        .args([
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            "/CN=localhost",
+            "-keyout",
+            &leaf_key.to_string_lossy(),
+            "-out",
+            &leaf_csr.to_string_lossy(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        gen_csr.status.success(),
+        "openssl CSR generation failed: {}",
+        String::from_utf8_lossy(&gen_csr.stderr)
+    );
+
+    let sign_leaf = Command::new("openssl")
+        .args([
+            "x509",
+            "-req",
+            "-in",
+            &leaf_csr.to_string_lossy(),
+            "-CA",
+            &ca_cert.to_string_lossy(),
+            "-CAkey",
+            &ca_key.to_string_lossy(),
+            "-CAcreateserial",
+            "-days",
+            "1",
+            "-extfile",
+            &ext_file.to_string_lossy(),
+            "-out",
+            &leaf_cert.to_string_lossy(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        sign_leaf.status.success(),
+        "openssl leaf signing failed: {}",
+        String::from_utf8_lossy(&sign_leaf.stderr)
+    );
+
+    let fullchain = format!(
+        "{}\n{}",
+        std::fs::read_to_string(&leaf_cert).unwrap(),
+        std::fs::read_to_string(&ca_cert).unwrap()
+    );
+    std::fs::write(&cert_path, fullchain).unwrap();
+    let key_path = leaf_key;
+
+    let base_port = NEXT_PORT.fetch_add(10, Ordering::SeqCst);
+    let peers: Vec<(String, String, u16)> = (0..3)
+        .map(|i| (format!("tls-node{}", i), "127.0.0.1".to_string(), base_port + i as u16))
+        .collect();
+
+    let mut nodes = Vec::new();
+    let mut dirs = Vec::new();
+    let mut shutdowns = Vec::new();
+    for (id, host, port) in &peers {
+        let dir = TempDir::new().unwrap();
+        let storage_config = BlockDBConfig {
+            data_dir: dir.path().to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let cluster_config = build_cluster_config(
+            id,
+            host,
+            *port,
+            &peers,
+            Duration::from_millis(60),
+            Duration::from_millis(220),
+        );
+        let security = ClusterSecurity {
+            cluster_secret: Some("tls-cluster-secret".to_string()),
+            api_token: Some("tls-api-token".to_string()),
+            tls: Some(TlsConfig {
+                cert_path: cert_path.to_string_lossy().to_string(),
+                key_path: key_path.to_string_lossy().to_string(),
+            }),
+            master_key: None,
+        };
+        let node = ClusterNode::new_secure(cluster_config, storage_config, security).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let n = node.clone();
+        tokio::spawn(async move {
+            let _ = n
+                .start(async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        nodes.push(node);
+        dirs.push(dir);
+        shutdowns.push(tx);
+    }
+
+    // Wait for a leader to be elected over HTTPS Raft RPCs.
+    let mut leader_idx = None;
+    for _ in 0..120 {
+        for (i, node) in nodes.iter().enumerate() {
+            if node.is_leader().await {
+                leader_idx = Some(i);
+                break;
+            }
+        }
+        if leader_idx.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let leader_idx = leader_idx.expect("3-node TLS cluster did not elect a leader");
+    let follower_idx = (leader_idx + 1) % 3;
+    let follower_port = peers[follower_idx].2;
+
+    // Wait briefly for followers to learn the leader ID.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Write via a follower over HTTPS — proves HTTPS leader forwarding works
+    // end-to-end with certificate verification and bearer auth.
+    let kv_url = format!("https://127.0.0.1:{}/kv", follower_port);
+    let (ok, code) = curl(&[
+        "-sk",
+        "-o",
+        "/dev/null",
+        "-w",
+        "%{http_code}",
+        "-X",
+        "POST",
+        "-H",
+        "content-type: application/json",
+        "-H",
+        "authorization: Bearer tls-api-token",
+        "-d",
+        r#"{"key":"tls-key","value":"tls-val"}"#,
+        &kv_url,
+    ])
+    .await;
+    assert!(ok && code == "200", "forwarded write over TLS failed: ok={} code={}", ok, code);
+
+    // Wait for Raft replication to all 3 nodes over HTTPS.
+    let mut all_replicated = false;
+    for _ in 0..60 {
+        let mut matches = 0;
+        for node in &nodes {
+            if node.get(b"tls-key").await.unwrap() == Some(b"tls-val".to_vec()) {
+                matches += 1;
+            }
+        }
+        if matches == 3 {
+            all_replicated = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(all_replicated, "write did not replicate across all 3 TLS nodes");
+
+    for tx in shutdowns {
+        let _ = tx.send(());
+    }
+    drop(dirs);
+}
+

@@ -14,7 +14,7 @@ async fn test_config_defaults() {
     assert_eq!(config.wal_sync_interval_ms, 1000);
     assert_eq!(config.compaction_threshold, 4);
     assert_eq!(config.blockchain_batch_size, 1000);
-    assert_eq!(config.auth_enabled, true);
+    assert!(config.auth_enabled);
     assert_eq!(config.session_duration_hours, 24);
     assert_eq!(config.password_min_length, 8);
     assert_eq!(config.max_failed_attempts, 5);

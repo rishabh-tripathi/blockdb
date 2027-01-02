@@ -39,6 +39,9 @@ pub enum LogOperation {
     /// Cluster management operations
     AddNode { node_id: NodeId, address: crate::consensus::NodeAddress },
     RemoveNode { node_id: NodeId },
+    /// Cluster-wide GDPR crypto-shredding key distribution & erasure
+    GdprPutKey { subject: String, nonce: [u8; 12], wrapped_key: Vec<u8> },
+    GdprEraseSubject { subject: String },
     /// No-op for heartbeats
     NoOp,
 }
@@ -73,6 +76,12 @@ pub struct ReplicatedLog {
 }
 
 const DEFAULT_COMPACTION_RETENTION: u64 = 10_000;
+
+impl Default for ReplicatedLog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl ReplicatedLog {
     /// In-memory-only log (tests, single-node demos without persistence).
@@ -140,8 +149,10 @@ impl ReplicatedLog {
         Ok(())
     }
 
-    /// Follower AppendEntries: truncate conflicts and append new entries, each change
-    /// made durable before the follower acknowledges success.
+    /// Follower AppendEntries (Raft §5.3 Rules 3 & 4):
+    /// Only truncate if an existing entry conflicts with a new one (same index, different
+    /// term), and never truncate committed entries. Reordered/stale AppendEntries with
+    /// matching prefixes or empty heartbeats leave the existing log untouched.
     pub fn append_entries(
         &mut self,
         prev_log_index: u64,
@@ -156,20 +167,42 @@ impl ReplicatedLog {
             return Ok(false);
         }
 
-        // Truncate conflicting suffix (durably rewrite the prefix that survives).
-        // `keep` is the number of in-memory entries to retain (those up to prev_log_index).
-        if prev_log_index < self.last_log_index() {
-            let keep = (prev_log_index - self.base_index) as usize;
-            self.entries.truncate(keep);
-            if let Some(store) = self.store.as_mut() {
-                store.rewrite(&self.entries).map_err(|e| {
-                    BlockDBError::ConsensusError(format!("log truncate persist failed: {}", e))
-                })?;
+        let mut first_new: usize = entries.len();
+        for (i, entry) in entries.iter().enumerate() {
+            let idx = prev_log_index + 1 + i as u64;
+            if idx <= self.base_index {
+                continue;
+            }
+            if idx <= self.last_log_index() {
+                let existing_term = self.get_term(idx);
+                if existing_term.as_ref().map(|t| t.0) == Some(entry.term.0) {
+                    // Already have this exact entry; do not truncate.
+                    continue;
+                }
+                // Conflict detected: refuse to truncate any already-committed entry.
+                if idx <= self.commit_index {
+                    return Err(BlockDBError::ConsensusError(format!(
+                        "refusing to truncate committed log entry at index {} (commit_index={})",
+                        idx, self.commit_index
+                    )));
+                }
+                let keep = (idx - 1 - self.base_index) as usize;
+                self.entries.truncate(keep);
+                if let Some(store) = self.store.as_mut() {
+                    store.rewrite(&self.entries).map_err(|e| {
+                        BlockDBError::ConsensusError(format!("log truncate persist failed: {}", e))
+                    })?;
+                }
+                first_new = i;
+                break;
+            } else {
+                first_new = i;
+                break;
             }
         }
 
-        // Append new entries, persisting each before it is visible.
-        for entry in entries {
+        // Append any entries not already present in our log, persisting each first.
+        for entry in entries.into_iter().skip(first_new) {
             if let Some(store) = self.store.as_mut() {
                 store.append(&entry).map_err(|e| {
                     BlockDBError::ConsensusError(format!("log append persist failed: {}", e))
@@ -405,9 +438,9 @@ mod compaction_tests {
         log.compact(5).unwrap();
 
         // prev_log_index below the base can't be matched (entry is gone).
-        assert_eq!(log.append_entries(3, vec![]).unwrap(), false);
+        assert!(!log.append_entries(3, vec![]).unwrap());
         // prev_log_index at the current tail appends fine.
-        assert_eq!(log.append_entries(8, vec![e(9, 1)]).unwrap(), true);
+        assert!(log.append_entries(8, vec![e(9, 1)]).unwrap());
         assert_eq!(log.get_entry(9).unwrap().index, 9);
     }
 

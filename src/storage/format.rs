@@ -53,33 +53,37 @@ pub fn open_or_init(data_dir: &str) -> Result<u32, BlockDBError> {
 /// Apply forward migrations from `from` to `to`, one version at a time. New format
 /// changes register their migration step here. (v1 is the first versioned format, so
 /// there are no steps yet — the framework is in place for the first breaking change.)
-fn migrate(data_dir: &str, from: u32, to: u32) -> Result<(), BlockDBError> {
-    let v = from;
-    while v < to {
-        match v {
-            // Example for the future:
-            // 1 => migrate_v1_to_v2(data_dir)?,
-            _ => {
-                return Err(BlockDBError::StorageError(format!(
-                    "no migration path from on-disk format v{} (data dir '{}')",
-                    v, data_dir
-                )));
-            }
-        }
-        #[allow(unreachable_code)]
-        {
-            v += 1;
-        }
-    }
-    Ok(())
+fn migrate(data_dir: &str, from: u32, _to: u32) -> Result<(), BlockDBError> {
+    // v1 is the first versioned format; future breaking changes register
+    // step-by-step migrations here (e.g. 1 => migrate_v1_to_v2(data_dir)?).
+    Err(BlockDBError::StorageError(format!(
+        "no migration path from on-disk format v{} (data dir '{}')",
+        from, data_dir
+    )))
 }
 
 fn write_marker(path: &Path, version: u32) -> Result<(), BlockDBError> {
+    use std::io::Write;
     let tmp = path.with_extension("tmp");
     let body = format!("{}\nversion={}\n", MARKER_MAGIC, version);
-    fs::write(&tmp, body.as_bytes())
-        .and_then(|_| fs::rename(&tmp, path))
-        .map_err(|e| BlockDBError::StorageError(format!("write format marker: {}", e)))?;
+    {
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)
+            .map_err(|e| BlockDBError::StorageError(format!("create format tmp: {}", e)))?;
+        f.write_all(body.as_bytes())
+            .and_then(|_| f.sync_all())
+            .map_err(|e| BlockDBError::StorageError(format!("write format tmp: {}", e)))?;
+    }
+    fs::rename(&tmp, path)
+        .map_err(|e| BlockDBError::StorageError(format!("rename format marker: {}", e)))?;
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
 }
 

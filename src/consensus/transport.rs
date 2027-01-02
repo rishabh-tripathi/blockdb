@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use hyper::client::HttpConnector;
 use hyper::{Body, Client, Request};
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
@@ -44,22 +45,40 @@ impl RaftTransport for NoopTransport {
 /// Header carrying the pre-shared cluster secret on inter-node Raft RPCs.
 pub const CLUSTER_AUTH_HEADER: &str = "x-cluster-auth";
 
-/// HTTP transport: POSTs each message to `http://<host>:<port>/raft/message`.
+/// HTTP/HTTPS transport: POSTs each message to `http(s)://<host>:<port>/raft/message`.
 pub struct HttpRaftTransport {
     timeout: Duration,
     /// Pre-shared secret attached to every outbound Raft RPC so peers can reject
     /// forged consensus messages. `None` = unauthenticated (dev/single-node).
     cluster_secret: Option<String>,
-    /// A single pooled client reused for every peer, so Raft RPCs ride on kept-alive
-    /// connections instead of a fresh TCP+handshake per heartbeat.
-    client: Client<HttpConnector>,
+    /// When true, outbound Raft RPCs use `https://`.
+    use_tls: bool,
+    /// A single pooled HTTP/HTTPS client reused for every peer, so Raft RPCs ride on
+    /// kept-alive connections instead of a fresh TCP+TLS handshake per heartbeat.
+    client: Client<HttpsConnector<HttpConnector>>,
 }
 
-fn pooled_client() -> Client<HttpConnector> {
+/// Build a pooled HTTP/HTTPS client. When `tls_config` is provided, uses it for HTTPS
+/// connections (allowing custom/self-signed cluster CAs); otherwise uses webpki roots.
+pub fn build_cluster_http_client(
+    tls_config: Option<tokio_rustls::rustls::ClientConfig>,
+) -> Client<HttpsConnector<HttpConnector>> {
+    let connector = match tls_config {
+        Some(cfg) => HttpsConnectorBuilder::new()
+            .with_tls_config(cfg)
+            .https_or_http()
+            .enable_http1()
+            .build(),
+        None => HttpsConnectorBuilder::new()
+            .with_webpki_roots()
+            .https_or_http()
+            .enable_http1()
+            .build(),
+    };
     Client::builder()
         .pool_idle_timeout(Duration::from_secs(30))
-        .pool_max_idle_per_host(4)
-        .build_http()
+        .pool_max_idle_per_host(8)
+        .build(connector)
 }
 
 impl HttpRaftTransport {
@@ -67,7 +86,8 @@ impl HttpRaftTransport {
         HttpRaftTransport {
             timeout: Duration::from_millis(500),
             cluster_secret: None,
-            client: pooled_client(),
+            use_tls: false,
+            client: build_cluster_http_client(None),
         }
     }
 
@@ -75,7 +95,8 @@ impl HttpRaftTransport {
         HttpRaftTransport {
             timeout,
             cluster_secret: None,
-            client: pooled_client(),
+            use_tls: false,
+            client: build_cluster_http_client(None),
         }
     }
 
@@ -84,7 +105,23 @@ impl HttpRaftTransport {
         HttpRaftTransport {
             timeout,
             cluster_secret,
-            client: pooled_client(),
+            use_tls: false,
+            client: build_cluster_http_client(None),
+        }
+    }
+
+    /// Transport supporting both `cluster_secret` and outbound TLS (`https://`).
+    pub fn with_secret_and_tls(
+        timeout: Duration,
+        cluster_secret: Option<String>,
+        tls_config: Option<tokio_rustls::rustls::ClientConfig>,
+    ) -> Self {
+        let use_tls = tls_config.is_some();
+        HttpRaftTransport {
+            timeout,
+            cluster_secret,
+            use_tls,
+            client: build_cluster_http_client(tls_config),
         }
     }
 }
@@ -103,7 +140,8 @@ impl RaftTransport for HttpRaftTransport {
             Ok(b) => b,
             Err(_) => return,
         };
-        let uri = format!("{}/raft/message", target.to_url());
+        let scheme = if self.use_tls { "https" } else { "http" };
+        let uri = format!("{}://{}:{}/raft/message", scheme, target.host, target.port);
         let mut builder = Request::post(&uri).header("content-type", "application/json");
         if let Some(secret) = &self.cluster_secret {
             builder = builder.header(CLUSTER_AUTH_HEADER, secret);
@@ -114,6 +152,21 @@ impl RaftTransport for HttpRaftTransport {
         };
 
         // Best-effort: a timeout or connection error is fine — Raft retries.
-        let _ = timeout(self.timeout, self.client.request(req)).await;
+        // Drain the response body so Hyper returns the TCP/TLS connection to the pool.
+        match timeout(self.timeout, self.client.request(req)).await {
+            Ok(Ok(resp)) => {
+                let _ = timeout(
+                    Duration::from_millis(200),
+                    hyper::body::to_bytes(resp.into_body()),
+                )
+                .await;
+            }
+            Ok(Err(e)) => {
+                tracing::debug!(%uri, error = %e, "raft transport send failed");
+            }
+            Err(_) => {
+                tracing::debug!(%uri, "raft transport send timed out");
+            }
+        }
     }
 }

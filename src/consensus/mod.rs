@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use serde::{Serialize, Deserialize};
 use uuid::Uuid;
 
@@ -40,6 +40,12 @@ impl NodeId {
     
     pub fn from_string(s: String) -> Self {
         NodeId(s)
+    }
+}
+
+impl Default for NodeId {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -125,6 +131,12 @@ impl Term {
     }
 }
 
+impl Default for Term {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ConsensusMessage {
     RequestVote {
@@ -191,7 +203,7 @@ pub struct ConsensusState {
     pub state: RaftState,
     pub current_term: Term,
     pub voted_for: Option<NodeId>,
-    pub last_heartbeat: SystemTime,
+    pub last_heartbeat: std::time::Instant,
     pub leader_id: Option<NodeId>,
 }
 
@@ -201,7 +213,7 @@ impl ConsensusState {
             state: RaftState::Follower,
             current_term: Term::new(),
             voted_for: None,
-            last_heartbeat: SystemTime::now(),
+            last_heartbeat: std::time::Instant::now(),
             leader_id: None,
         }
     }
@@ -211,7 +223,7 @@ impl ConsensusState {
         self.current_term = term;
         self.voted_for = None;
         self.leader_id = leader_id;
-        self.last_heartbeat = SystemTime::now();
+        self.last_heartbeat = std::time::Instant::now();
     }
     
     pub fn become_candidate(&mut self) {
@@ -219,19 +231,28 @@ impl ConsensusState {
         self.current_term.increment();
         self.voted_for = None;
         self.leader_id = None;
-        self.last_heartbeat = SystemTime::now();
+        self.last_heartbeat = std::time::Instant::now();
     }
     
     pub fn become_leader(&mut self, node_id: NodeId) {
         self.state = RaftState::Leader;
-        self.leader_id = Some(node_id);
-        self.voted_for = None;
-        self.last_heartbeat = SystemTime::now();
+        self.leader_id = Some(node_id.clone());
+        // Raft safety: NEVER clear voted_for when becoming leader in the current term.
+        // Keeping voted_for = Some(self) guarantees a leader can never grant a second
+        // vote to a rival candidate in the same term.
+        if self.voted_for.is_none() {
+            self.voted_for = Some(node_id);
+        }
+        self.last_heartbeat = std::time::Instant::now();
     }
     
     pub fn is_election_timeout(&self, timeout: Duration) -> bool {
-        SystemTime::now()
-            .duration_since(self.last_heartbeat)
-            .unwrap_or(Duration::ZERO) > timeout
+        self.last_heartbeat.elapsed() > timeout
+    }
+}
+
+impl Default for ConsensusState {
+    fn default() -> Self {
+        Self::new()
     }
 }

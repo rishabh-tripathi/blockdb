@@ -268,7 +268,7 @@ impl TemporalPermission {
             }
             AccessCondition::MaxOperations { limit, current } => current < limit,
             AccessCondition::IPWhitelist { allowed_ips } => {
-                context.client_ip.as_ref().map_or(false, |ip| allowed_ips.contains(ip))
+                context.client_ip.as_ref().is_some_and(|ip| allowed_ips.contains(ip))
             }
             AccessCondition::RequireAdditionalAuth => context.additional_auth_verified,
         })

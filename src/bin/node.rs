@@ -123,10 +123,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err("both --tls-cert and --tls-key must be provided together".into());
         }
     };
+    let master_key = match std::env::var("BLOCKDB_MASTER_KEY").ok().filter(|s| !s.is_empty()) {
+        Some(raw) => Some(blockdb::gdpr::MasterKey::from_base64(&raw)?),
+        None => None,
+    };
     let security = ClusterSecurity {
         cluster_secret: args.cluster_secret.filter(|s| !s.is_empty()),
         api_token: args.api_token.filter(|s| !s.is_empty()),
         tls,
+        master_key,
     };
     if security.cluster_secret.is_none() {
         tracing::warn!("no --cluster-secret set: /raft/message is UNAUTHENTICATED");

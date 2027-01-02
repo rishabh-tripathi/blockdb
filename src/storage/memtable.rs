@@ -76,3 +76,9 @@ impl MemTable {
             .map(|(_, record)| record)
     }
 }
+
+impl Default for MemTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}

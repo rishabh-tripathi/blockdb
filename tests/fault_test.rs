@@ -211,13 +211,11 @@ async fn test_leader_failover_on_crash() {
     // The new leader accepts a write that commits on both survivors.
     let new_leader_node = nodes[new_leader].as_ref().unwrap().node.clone();
     new_leader_node.put(b"after", b"failover").await.unwrap();
-    for slot in nodes.iter() {
-        if let Some(rn) = slot {
-            assert!(
-                wait_for_value(&rn.node, b"after", b"failover").await,
-                "survivor never got the post-failover write"
-            );
-        }
+    for rn in nodes.iter().flatten() {
+        assert!(
+            wait_for_value(&rn.node, b"after", b"failover").await,
+            "survivor never got the post-failover write"
+        );
     }
 
     for slot in nodes.into_iter().flatten() {
@@ -322,13 +320,13 @@ async fn test_remove_node_from_live_cluster() {
 
     // Make node2 the removable one with a long election timeout.
     let mut nodes: Vec<Option<RunningNode>> = Vec::new();
-    for i in 0..size {
+    for (i, dir) in dirs.iter().enumerate() {
         let election = if i == 2 { 3000 } else { 150 };
         nodes.push(Some(start_one_timed(
             &format!("node{}", i),
             base + i as u16,
             &peers,
-            dirs[i].path(),
+            dir.path(),
             50,
             election,
         )));
@@ -348,13 +346,11 @@ async fn test_remove_node_from_live_cluster() {
     nodes[2].take().unwrap().crash().await;
 
     leader_node.put(b"after", b"removal").await.unwrap();
-    for slot in nodes.iter() {
-        if let Some(rn) = slot {
-            assert!(
-                wait_for_value(&rn.node, b"after", b"removal").await,
-                "remaining node did not get the post-removal write"
-            );
-        }
+    for rn in nodes.iter().flatten() {
+        assert!(
+            wait_for_value(&rn.node, b"after", b"removal").await,
+            "remaining node did not get the post-removal write"
+        );
     }
 
     for slot in nodes.into_iter().flatten() {

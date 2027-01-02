@@ -36,6 +36,7 @@ pub enum RevocationStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Default)]
 pub struct IdentityMetadata {
     pub display_name: Option<String>,
     pub email: Option<String>,
@@ -48,21 +49,6 @@ pub struct IdentityMetadata {
     pub password_salt: Option<Vec<u8>>,
 }
 
-impl Default for IdentityMetadata {
-    fn default() -> Self {
-        Self {
-            display_name: None,
-            email: None,
-            created_by: None,
-            last_login: None,
-            login_count: 0,
-            failed_login_attempts: 0,
-            last_failed_login: None,
-            password_hash: None,
-            password_salt: None,
-        }
-    }
-}
 
 impl CryptoIdentity {
     pub fn new(
@@ -76,8 +62,10 @@ impl CryptoIdentity {
             .unwrap()
             .as_secs();
 
-        let mut metadata = IdentityMetadata::default();
-        metadata.created_by = created_by;
+        let metadata = IdentityMetadata {
+            created_by,
+            ..Default::default()
+        };
 
         Self {
             user_id,
@@ -111,7 +99,7 @@ impl CryptoIdentity {
         match (&self.metadata.password_hash, &self.metadata.password_salt) {
             (Some(hash), Some(salt)) => {
                 let computed_hash = CryptoUtils::hash_password(password, salt);
-                Ok(computed_hash == *hash)
+                Ok(CryptoUtils::constant_time_eq(&computed_hash, hash))
             }
             _ => Ok(false), // No password set
         }
@@ -131,7 +119,7 @@ impl CryptoIdentity {
                 if let Some(until_time) = until {
                     let now = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
-                        .unwrap()
+                        .unwrap_or_default()
                         .as_secs();
                     now < *until_time
                 } else {
@@ -145,7 +133,7 @@ impl CryptoIdentity {
     pub fn revoke(&mut self, revoked_by: UserId, reason: String, block_index: u64) {
         let revoked_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_secs();
 
         self.revocation_status = RevocationStatus::Revoked {
@@ -159,7 +147,7 @@ impl CryptoIdentity {
     pub fn suspend(&mut self, suspended_by: UserId, reason: String, until: Option<u64>, block_index: u64) {
         let suspended_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_secs();
 
         self.revocation_status = RevocationStatus::Suspended {
@@ -178,7 +166,7 @@ impl CryptoIdentity {
     pub fn record_login_success(&mut self) {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_secs();
 
         self.metadata.last_login = Some(now);
@@ -189,7 +177,7 @@ impl CryptoIdentity {
     pub fn record_login_failure(&mut self) {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_secs();
 
         self.metadata.failed_login_attempts += 1;
@@ -197,7 +185,24 @@ impl CryptoIdentity {
     }
 
     pub fn should_lock_account(&self, max_failed_attempts: u64) -> bool {
-        self.metadata.failed_login_attempts >= max_failed_attempts
+        self.is_locked_out(max_failed_attempts, 30 * 60)
+    }
+
+    /// True if failed attempts reached the threshold AND the lockout window has not yet expired.
+    pub fn is_locked_out(&self, max_failed_attempts: u64, lockout_duration_secs: u64) -> bool {
+        if self.metadata.failed_login_attempts < max_failed_attempts {
+            return false;
+        }
+        match self.metadata.last_failed_login {
+            Some(last_failed) => {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                now.saturating_sub(last_failed) < lockout_duration_secs
+            }
+            None => true,
+        }
     }
 
     pub fn sign_operation(

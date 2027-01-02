@@ -5,20 +5,13 @@ metadata:
   name: blockdb
   namespace: blockdb
 
-# Common labels applied to all resources
 commonLabels:
   app.kubernetes.io/name: blockdb
   app.kubernetes.io/version: "0.1.0"
   app.kubernetes.io/managed-by: kustomize
 
-# Common annotations
-commonAnnotations:
-  deployment.kubernetes.io/revision: "1"
-
-# Namespace for all resources
 namespace: blockdb
 
-# Resources to include
 resources:
 - namespace.yaml
 - rbac.yaml
@@ -28,13 +21,11 @@ resources:
 - pdb.yaml
 - ingress.yaml
 
-# Images to customize
 images:
 - name: blockdb
-  newTag: latest
+  newTag: "0.1.0"
   # newName: your-registry/blockdb  # Uncomment to use custom registry
 
-# ConfigMap generator for additional configs
 configMapGenerator:
 - name: blockdb-env-config
   literals:
@@ -42,18 +33,15 @@ configMapGenerator:
   - LOG_LEVEL=info
   - CLUSTER_SIZE=3
 
-# Secret generator for sensitive data
-secretGenerator:
-- name: blockdb-secrets
-  literals:
-  - database-password=changeme
-  - jwt-secret=your-jwt-secret-here
-  type: Opaque
+# NOTE: Do NOT commit plaintext secrets into kustomization.yaml.
+# Create `blockdb-secrets` out-of-band (or via External Secrets / Sealed Secrets / Vault):
+#   kubectl -n blockdb create secret generic blockdb-secrets \
+#     --from-literal=cluster-secret="$(openssl rand -hex 32)" \
+#     --from-literal=api-token="$(openssl rand -hex 32)" \
+#     --from-literal=master-key="$(openssl rand -base64 32)"
 
-# Patches for different environments
 patchesStrategicMerge:
 - |-
-  # Production resource adjustments
   apiVersion: apps/v1
   kind: StatefulSet
   metadata:
@@ -71,13 +59,6 @@ patchesStrategicMerge:
               memory: "4Gi"
               cpu: "2000m"
 
-# Replicas
 replicas:
 - name: blockdb
   count: 3
-
-# Name prefix for all resources
-namePrefix: ""
-
-# Name suffix for all resources  
-nameSuffix: ""

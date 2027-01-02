@@ -5,8 +5,8 @@ use tempfile::TempDir;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
 
-/// Comprehensive performance benchmarks for BlockDB
-/// Tests throughput, latency, and scalability under various conditions
+// Comprehensive performance benchmarks for BlockDB
+// Tests throughput, latency, and scalability under various conditions
 
 fn create_test_db() -> (BlockDBHandle, TempDir) {
     let temp_dir = TempDir::new().unwrap();

@@ -5,9 +5,9 @@ services:
     build: .
     image: blockdb:latest
     container_name: blockdb-node1
+    command: ["node"]
     ports:
       - "8081:8080"
-      - "9091:9090"
     volumes:
       - blockdb_node1_data:/var/lib/blockdb
       - blockdb_node1_logs:/var/log/blockdb
@@ -15,17 +15,16 @@ services:
       - BLOCKDB_NODE_ID=node1
       - BLOCKDB_HOST=0.0.0.0
       - BLOCKDB_PORT=8080
-      - BLOCKDB_PEERS=blockdb-node2:8080,blockdb-node3:8080
-      - BLOCKDB_HEARTBEAT_INTERVAL=150
-      - BLOCKDB_ELECTION_TIMEOUT=300
+      - BLOCKDB_PEERS=node1@blockdb-node1:8080,node2@blockdb-node2:8080,node3@blockdb-node3:8080
+      - BLOCKDB_CLUSTER_SECRET=${BLOCKDB_CLUSTER_SECRET:-}
+      - BLOCKDB_API_TOKEN=${BLOCKDB_API_TOKEN:-}
       - BLOCKDB_LOG_LEVEL=info
-      - BLOCKDB_WAIT_FOR_PEERS=false  # Leader starts first
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
-      interval: 30s
-      timeout: 10s
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/healthz"]
+      interval: 15s
+      timeout: 5s
       retries: 3
-      start_period: 15s
+      start_period: 10s
     restart: unless-stopped
     networks:
       - blockdb-cluster
@@ -34,9 +33,9 @@ services:
     build: .
     image: blockdb:latest
     container_name: blockdb-node2
+    command: ["node"]
     ports:
       - "8082:8080"
-      - "9092:9090"
     volumes:
       - blockdb_node2_data:/var/lib/blockdb
       - blockdb_node2_logs:/var/log/blockdb
@@ -44,19 +43,16 @@ services:
       - BLOCKDB_NODE_ID=node2
       - BLOCKDB_HOST=0.0.0.0
       - BLOCKDB_PORT=8080
-      - BLOCKDB_PEERS=blockdb-node1:8080,blockdb-node3:8080
-      - BLOCKDB_HEARTBEAT_INTERVAL=150
-      - BLOCKDB_ELECTION_TIMEOUT=300
+      - BLOCKDB_PEERS=node1@blockdb-node1:8080,node2@blockdb-node2:8080,node3@blockdb-node3:8080
+      - BLOCKDB_CLUSTER_SECRET=${BLOCKDB_CLUSTER_SECRET:-}
+      - BLOCKDB_API_TOKEN=${BLOCKDB_API_TOKEN:-}
       - BLOCKDB_LOG_LEVEL=info
-      - BLOCKDB_WAIT_FOR_PEERS=true
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
-      interval: 30s
-      timeout: 10s
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/healthz"]
+      interval: 15s
+      timeout: 5s
       retries: 3
-      start_period: 20s
-    depends_on:
-      - blockdb-node1
+      start_period: 10s
     restart: unless-stopped
     networks:
       - blockdb-cluster
@@ -65,9 +61,9 @@ services:
     build: .
     image: blockdb:latest
     container_name: blockdb-node3
+    command: ["node"]
     ports:
       - "8083:8080"
-      - "9093:9090"
     volumes:
       - blockdb_node3_data:/var/lib/blockdb
       - blockdb_node3_logs:/var/log/blockdb
@@ -75,27 +71,23 @@ services:
       - BLOCKDB_NODE_ID=node3
       - BLOCKDB_HOST=0.0.0.0
       - BLOCKDB_PORT=8080
-      - BLOCKDB_PEERS=blockdb-node1:8080,blockdb-node2:8080
-      - BLOCKDB_HEARTBEAT_INTERVAL=150
-      - BLOCKDB_ELECTION_TIMEOUT=300
+      - BLOCKDB_PEERS=node1@blockdb-node1:8080,node2@blockdb-node2:8080,node3@blockdb-node3:8080
+      - BLOCKDB_CLUSTER_SECRET=${BLOCKDB_CLUSTER_SECRET:-}
+      - BLOCKDB_API_TOKEN=${BLOCKDB_API_TOKEN:-}
       - BLOCKDB_LOG_LEVEL=info
-      - BLOCKDB_WAIT_FOR_PEERS=true
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
-      interval: 30s
-      timeout: 10s
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/healthz"]
+      interval: 15s
+      timeout: 5s
       retries: 3
-      start_period: 25s
-    depends_on:
-      - blockdb-node1
-      - blockdb-node2
+      start_period: 10s
     restart: unless-stopped
     networks:
       - blockdb-cluster
 
   # Load balancer for the cluster
   nginx:
-    image: nginx:alpine
+    image: nginx:1.27-alpine
     container_name: blockdb-lb
     ports:
       - "8080:80"

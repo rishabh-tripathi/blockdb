@@ -307,3 +307,235 @@ async fn cluster_wide_gdpr_crypto_shredding_erases_across_all_nodes() {
         let _ = tx.send(());
     }
 }
+
+/// 9. Multi-node RBAC replication: users, permissions, sessions, and revocations
+/// replicate through Raft and are enforced across every node in the cluster.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cluster_wide_rbac_auth_replication_and_revocation() {
+    use blockdb::cluster::{ClusterNode, ClusterSecurity};
+    use blockdb::consensus::{ClusterConfig, NodeAddress, NodeId};
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use hyper::{Method, Request, StatusCode};
+    use hyper_util::client::legacy::Client;
+    use hyper_util::rt::TokioExecutor;
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    let ports = [29401u16, 29402, 29403];
+    let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new().unwrap()).collect();
+    let mut nodes = Vec::new();
+    let mut shutdowns = Vec::new();
+
+    for i in 0..3 {
+        let mut peers = HashMap::new();
+        for (j, &port) in ports.iter().enumerate() {
+            if i != j {
+                peers.insert(
+                    NodeId::from_string(format!("rbac-n{}", j + 1)),
+                    NodeAddress::new("127.0.0.1".to_string(), port),
+                );
+            }
+        }
+        let ccfg = ClusterConfig {
+            node_id: NodeId::from_string(format!("rbac-n{}", i + 1)),
+            address: NodeAddress::new("127.0.0.1".to_string(), ports[i]),
+            peers,
+            heartbeat_interval: Duration::from_millis(50),
+            election_timeout: Duration::from_millis(180),
+            compaction_retention: 1000,
+        };
+        let scfg = BlockDBConfig {
+            data_dir: dirs[i].path().to_string_lossy().to_string(),
+            wal_sync_interval_ms: 0,
+            ..Default::default()
+        };
+        let sec = ClusterSecurity {
+            cluster_secret: Some("rbac-cluster-secret".to_string()),
+            rbac_enabled: true,
+            admin_password: Some("Admin!Pass123".to_string()),
+            ..Default::default()
+        };
+        let node = ClusterNode::new_secure(ccfg, scfg, sec).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let n_clone = node.clone();
+        tokio::spawn(async move {
+            let _ = n_clone.start(async move { let _ = rx.await; }).await;
+        });
+        nodes.push(node);
+        shutdowns.push(tx);
+    }
+
+    // Wait for leader election.
+    let mut leader_idx = None;
+    for _ in 0..80 {
+        for (i, n) in nodes.iter().enumerate() {
+            if n.is_leader().await {
+                leader_idx = Some(i);
+                break;
+            }
+        }
+        if leader_idx.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let leader_idx = leader_idx.expect("RBAC cluster must elect a leader");
+    let follower_idx = (leader_idx + 1) % 3;
+    let leader_port = ports[leader_idx];
+    let follower_port = ports[follower_idx];
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    let req_json = |method: Method, port: u16, path: &str, token: Option<&str>, body: &str| {
+        let client = client.clone();
+        let uri = format!("http://127.0.0.1:{}{}", port, path);
+        let token = token.map(|s| s.to_string());
+        let body = body.to_string();
+        async move {
+            let mut b = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json");
+            if let Some(t) = token {
+                b = b.header("authorization", format!("Bearer {}", t));
+            }
+            let req = b.body(Full::new(Bytes::from(body))).unwrap();
+            let resp = client.request(req).await.unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            (status, val)
+        }
+    };
+
+    // 1. Unauthenticated write is rejected with 401.
+    let (st, _) = req_json(Method::POST, leader_port, "/kv", None, r#"{"key":"k","value":"v"}"#).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 2. Admin logs in on leader.
+    let (st, body) = req_json(
+        Method::POST,
+        leader_port,
+        "/auth/login",
+        None,
+        r#"{"username":"admin","password":"Admin!Pass123"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_tok = body["token"].as_str().unwrap().to_string();
+
+    // 3. Admin creates 'writer' (read+write) and 'reader' (read-only).
+    let (st, _) = req_json(
+        Method::POST,
+        leader_port,
+        "/auth/users",
+        Some(&admin_tok),
+        r#"{"username":"writer","password":"Writer!Pass123","permissions":["read","write"]}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = req_json(
+        Method::POST,
+        leader_port,
+        "/auth/users",
+        Some(&admin_tok),
+        r#"{"username":"reader","password":"Reader!Pass123","permissions":["read"]}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 4. Writer and reader log in on leader (sessions replicate via Raft).
+    let (st, body) = req_json(
+        Method::POST,
+        leader_port,
+        "/auth/login",
+        None,
+        r#"{"username":"writer","password":"Writer!Pass123"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let writer_tok = body["token"].as_str().unwrap().to_string();
+
+    let (st, body) = req_json(
+        Method::POST,
+        leader_port,
+        "/auth/login",
+        None,
+        r#"{"username":"reader","password":"Reader!Pass123"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let reader_tok = body["token"].as_str().unwrap().to_string();
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // 5. Writer writes via FOLLOWER (proves session replicated + leader forwarding works).
+    let (st, _) = req_json(
+        Method::POST,
+        follower_port,
+        "/kv",
+        Some(&writer_tok),
+        r#"{"key":"rbac-k1","value":"rbac-v1"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 6. Reader can read on follower (200) but is rejected on write (403 FORBIDDEN).
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let (st, body) = req_json(
+        Method::GET,
+        follower_port,
+        "/kv?key=rbac-k1",
+        Some(&reader_tok),
+        "",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["value"], "rbac-v1");
+
+    let (st, _) = req_json(
+        Method::POST,
+        follower_port,
+        "/kv",
+        Some(&reader_tok),
+        r#"{"key":"rbac-k2","value":"nope"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 7. Admin revokes 'writer' — token must be rejected across ALL 3 nodes.
+    let (st, _) = req_json(
+        Method::POST,
+        leader_port,
+        "/auth/users/revoke",
+        Some(&admin_tok),
+        r#"{"username":"writer","reason":"offboarded"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    for &port in &ports {
+        let (st, _) = req_json(
+            Method::GET,
+            port,
+            "/kv?key=rbac-k1",
+            Some(&writer_tok),
+            "",
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNAUTHORIZED,
+            "revoked user's token must be rejected on port {}",
+            port
+        );
+    }
+
+    for tx in shutdowns {
+        let _ = tx.send(());
+    }
+}
+

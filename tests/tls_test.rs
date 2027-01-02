@@ -118,8 +118,12 @@ async fn test_cluster_serves_tls_with_auth() {
         tls: Some(TlsConfig {
             cert_path: cert_path.to_string_lossy().to_string(),
             key_path: key_path.to_string_lossy().to_string(),
+            ca_path: None,
+            require_client_cert: false,
         }),
         master_key: None,
+        rbac_enabled: false,
+        admin_password: None,
     };
 
     let node = ClusterNode::new_secure(cluster_config, storage_config, security).unwrap();
@@ -318,8 +322,12 @@ async fn test_three_node_tls_cluster_election_and_forwarding() {
             tls: Some(TlsConfig {
                 cert_path: cert_path.to_string_lossy().to_string(),
                 key_path: key_path.to_string_lossy().to_string(),
+                ca_path: None,
+                require_client_cert: false,
             }),
             master_key: None,
+            rbac_enabled: false,
+            admin_password: None,
         };
         let node = ClusterNode::new_secure(cluster_config, storage_config, security).unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
@@ -395,6 +403,187 @@ async fn test_three_node_tls_cluster_election_and_forwarding() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(all_replicated, "write did not replicate across all 3 TLS nodes");
+
+    for tx in shutdowns {
+        let _ = tx.send(());
+    }
+    drop(dirs);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_three_node_mtls_cluster_and_rejects_unauthenticated_client() {
+    if !curl_available().await || !openssl_available().await {
+        eprintln!("curl or openssl not available; skipping 3-node mTLS cluster test");
+        return;
+    }
+
+    let certs_dir = TempDir::new().unwrap();
+    let ca_key = certs_dir.path().join("ca-key.pem");
+    let ca_cert = certs_dir.path().join("ca-cert.pem");
+    let leaf_key = certs_dir.path().join("node-key.pem");
+    let leaf_csr = certs_dir.path().join("node.csr");
+    let leaf_cert = certs_dir.path().join("node-cert.pem");
+    let ext_file = certs_dir.path().join("node.ext");
+
+    // Cert must allow both serverAuth and clientAuth for peer-to-peer mTLS.
+    std::fs::write(
+        &ext_file,
+        "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n",
+    )
+    .unwrap();
+
+    assert!(Command::new("openssl")
+        .args([
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            "-subj", "/CN=BlockDB mTLS Test CA",
+            "-keyout", &ca_key.to_string_lossy(),
+            "-out", &ca_cert.to_string_lossy(),
+        ])
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+
+    assert!(Command::new("openssl")
+        .args([
+            "req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost",
+            "-keyout", &leaf_key.to_string_lossy(),
+            "-out", &leaf_csr.to_string_lossy(),
+        ])
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+
+    assert!(Command::new("openssl")
+        .args([
+            "x509", "-req", "-in", &leaf_csr.to_string_lossy(),
+            "-CA", &ca_cert.to_string_lossy(),
+            "-CAkey", &ca_key.to_string_lossy(),
+            "-CAcreateserial", "-days", "1",
+            "-extfile", &ext_file.to_string_lossy(),
+            "-out", &leaf_cert.to_string_lossy(),
+        ])
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+
+    let base_port = NEXT_PORT.fetch_add(10, Ordering::SeqCst);
+    let peers: Vec<(String, String, u16)> = (0..3)
+        .map(|i| (format!("mtls-node{}", i), "127.0.0.1".to_string(), base_port + i as u16))
+        .collect();
+
+    let mut nodes = Vec::new();
+    let mut dirs = Vec::new();
+    let mut shutdowns = Vec::new();
+    for (id, host, port) in &peers {
+        let dir = TempDir::new().unwrap();
+        let storage_config = BlockDBConfig {
+            data_dir: dir.path().to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let cluster_config = build_cluster_config(
+            id,
+            host,
+            *port,
+            &peers,
+            Duration::from_millis(60),
+            Duration::from_millis(220),
+        );
+        let security = ClusterSecurity {
+            cluster_secret: Some("mtls-secret".to_string()),
+            api_token: Some("mtls-token".to_string()),
+            tls: Some(TlsConfig {
+                cert_path: leaf_cert.to_string_lossy().to_string(),
+                key_path: leaf_key.to_string_lossy().to_string(),
+                ca_path: Some(ca_cert.to_string_lossy().to_string()),
+                require_client_cert: true,
+            }),
+            master_key: None,
+            rbac_enabled: false,
+            admin_password: None,
+        };
+        let node = ClusterNode::new_secure(cluster_config, storage_config, security).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let n = node.clone();
+        tokio::spawn(async move {
+            let _ = n
+                .start(async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        nodes.push(node);
+        dirs.push(dir);
+        shutdowns.push(tx);
+    }
+
+    // 1. Verify leader election succeeds over peer-to-peer mTLS.
+    let mut leader_idx = None;
+    for _ in 0..120 {
+        for (i, node) in nodes.iter().enumerate() {
+            if node.is_leader().await {
+                leader_idx = Some(i);
+                break;
+            }
+        }
+        if leader_idx.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let leader_idx = leader_idx.expect("3-node mTLS cluster did not elect a leader");
+    let follower_idx = (leader_idx + 1) % 3;
+    let follower_port = peers[follower_idx].2;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // 2. Client WITHOUT a client certificate must be rejected at the TLS handshake.
+    let status_url = format!("https://127.0.0.1:{}/status", follower_port);
+    let (ok_no_cert, _code) = curl(&[
+        "-s", "--cacert", &ca_cert.to_string_lossy(),
+        "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "3",
+        &status_url,
+    ])
+    .await;
+    assert!(!ok_no_cert, "mTLS server must reject clients without a valid client certificate");
+
+    // 3. Client WITH a CA-signed client certificate succeeds (including follower -> leader mTLS forwarding).
+    let kv_url = format!("https://127.0.0.1:{}/kv", follower_port);
+    let (ok_mtls, code) = curl(&[
+        "-s",
+        "--cacert", &ca_cert.to_string_lossy(),
+        "--cert", &leaf_cert.to_string_lossy(),
+        "--key", &leaf_key.to_string_lossy(),
+        "-o", "/dev/null", "-w", "%{http_code}",
+        "-X", "POST",
+        "-H", "content-type: application/json",
+        "-H", "authorization: Bearer mtls-token",
+        "-d", r#"{"key":"mtls-k","value":"mtls-v"}"#,
+        &kv_url,
+    ])
+    .await;
+    assert!(ok_mtls && code == "200", "mTLS write failed: ok={} code={}", ok_mtls, code);
+
+    // 4. Verify replication across all 3 mTLS nodes.
+    let mut all_replicated = false;
+    for _ in 0..60 {
+        let mut matches = 0;
+        for node in &nodes {
+            if node.get(b"mtls-k").await.unwrap() == Some(b"mtls-v".to_vec()) {
+                matches += 1;
+            }
+        }
+        if matches == 3 {
+            all_replicated = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(all_replicated, "mTLS write did not replicate to all 3 nodes");
 
     for tx in shutdowns {
         let _ = tx.send(());

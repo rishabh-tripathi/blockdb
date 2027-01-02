@@ -222,6 +222,8 @@ async fn test_kv_requires_api_token() {
         api_token: Some("s3cr3t-token".to_string()),
         tls: None,
         master_key: None,
+        rbac_enabled: false,
+        admin_password: None,
     };
     let cluster = spawn_cluster_secure(1, security).await;
     let _ = wait_for_leader(&cluster).await;
@@ -264,6 +266,8 @@ async fn test_raft_message_requires_cluster_secret() {
         api_token: None,
         tls: None,
         master_key: None,
+        rbac_enabled: false,
+        admin_password: None,
     };
     let cluster = spawn_cluster_secure(1, security).await;
     let _ = wait_for_leader(&cluster).await;
@@ -296,6 +300,8 @@ async fn test_secured_cluster_elects_and_replicates() {
         api_token: Some("tok".to_string()),
         tls: None,
         master_key: None,
+        rbac_enabled: false,
+        admin_password: None,
     };
     let cluster = spawn_cluster_secure(3, security).await;
     let leader = wait_for_leader(&cluster).await;
@@ -455,6 +461,8 @@ async fn test_admin_add_node_endpoint_requires_cluster_secret() {
         api_token: None,
         tls: None,
         master_key: None,
+        rbac_enabled: false,
+        admin_password: None,
     };
     let cluster = spawn_cluster_secure(1, security).await;
     let _ = wait_for_leader(&cluster).await;

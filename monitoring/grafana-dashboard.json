@@ -1,0 +1,94 @@
+{
+  "title": "BlockDB Cluster Overview",
+  "uid": "blockdb-cluster-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "tags": ["blockdb", "raft", "database"],
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Active Leaders",
+      "gridPos": { "x": 0, "y": 0, "w": 6, "h": 4 },
+      "targets": [{ "expr": "sum(blockdb_cluster_is_leader)", "refId": "A" }],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "green", "value": 1 },
+              { "color": "red", "value": 2 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Cluster Size",
+      "gridPos": { "x": 6, "y": 0, "w": 6, "h": 4 },
+      "targets": [{ "expr": "max(blockdb_cluster_size)", "refId": "A" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Nodes Seeing Leader",
+      "gridPos": { "x": 12, "y": 0, "w": 6, "h": 4 },
+      "targets": [{ "expr": "sum(blockdb_cluster_has_leader)", "refId": "A" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Min Node Uptime (s)",
+      "gridPos": { "x": 18, "y": 0, "w": 6, "h": 4 },
+      "targets": [{ "expr": "min(blockdb_cluster_uptime_seconds)", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "s" } }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "KV Reads & Writes (ops/s)",
+      "gridPos": { "x": 0, "y": 4, "w": 12, "h": 8 },
+      "targets": [
+        { "expr": "sum(rate(blockdb_cluster_kv_writes_total[1m]))", "legendFormat": "writes/s", "refId": "A" },
+        { "expr": "sum(rate(blockdb_cluster_kv_reads_total[1m]))", "legendFormat": "reads/s", "refId": "B" },
+        { "expr": "sum(rate(blockdb_cluster_forwarded_writes_total[1m]))", "legendFormat": "forwarded writes/s", "refId": "C" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops" } }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Write Errors & Auth Failures (req/s)",
+      "gridPos": { "x": 12, "y": 4, "w": 12, "h": 8 },
+      "targets": [
+        { "expr": "sum(rate(blockdb_cluster_write_errors_total[1m]))", "legendFormat": "write errors/s", "refId": "A" },
+        { "expr": "sum(rate(blockdb_cluster_auth_failures_total[1m]))", "legendFormat": "auth failures/s", "refId": "B" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps" } }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Raft RPC Rate per Node",
+      "gridPos": { "x": 0, "y": 12, "w": 12, "h": 8 },
+      "targets": [
+        { "expr": "rate(blockdb_cluster_raft_messages_total[1m])", "legendFormat": "{{instance}}", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps" } }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Leadership by Node",
+      "gridPos": { "x": 12, "y": 12, "w": 12, "h": 8 },
+      "targets": [
+        { "expr": "blockdb_cluster_is_leader", "legendFormat": "{{instance}}", "refId": "A" }
+      ]
+    }
+  ]
+}

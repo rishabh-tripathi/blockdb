@@ -40,10 +40,11 @@ use crate::storage::BlockDBConfig;
 use crate::transaction::Operation;
 use crate::BlockDBHandle;
 
-/// Applies committed Raft log entries to the local durable BlockDB (and optional GDPR keyring).
+/// Applies committed Raft log entries to the local durable BlockDB (and optional GDPR keyring & RBAC auth state).
 struct BlockDBStateMachine {
     db: BlockDBHandle,
     keyring: Option<Arc<crate::gdpr::SubjectKeyring>>,
+    auth: Option<Arc<crate::auth::AuthManager>>,
 }
 
 #[async_trait]
@@ -70,6 +71,13 @@ impl StateMachine for BlockDBStateMachine {
             LogOperation::GdprEraseSubject { subject } => {
                 if let Some(kr) = &self.keyring {
                     kr.erase(subject)?;
+                }
+                Ok(())
+            }
+            LogOperation::AuthSync { state_bytes } => {
+                if let Some(auth) = &self.auth {
+                    auth.apply_replicated_state(state_bytes)
+                        .map_err(BlockDBError::AuthError)?;
                 }
                 Ok(())
             }
@@ -177,24 +185,49 @@ pub struct ClusterSecurity {
     /// Optional 256-bit master key for cluster-wide GDPR crypto-shredding of consent
     /// records (`BLOCKDB_MASTER_KEY`, base64-encoded). Must be identical across nodes.
     pub master_key: Option<crate::gdpr::MasterKey>,
+    /// Enable cluster-wide RBAC authentication replicated through Raft (`BLOCKDB_AUTH_ENABLED`).
+    pub rbac_enabled: bool,
+    /// Optional initial admin password when `rbac_enabled` is true (`BLOCKDB_ADMIN_PASSWORD`).
+    pub admin_password: Option<String>,
 }
 
-/// Paths to the PEM-encoded server certificate chain and private key for TLS.
+/// Paths to the PEM-encoded server certificate chain, private key, optional CA bundle,
+/// and mutual TLS (mTLS) enforcement flag.
 #[derive(Debug, Clone)]
 pub struct TlsConfig {
     pub cert_path: String,
     pub key_path: String,
+    /// Optional path to a PEM CA bundle trusted for outbound peer TLS and (when
+    /// `require_client_cert` is true) inbound client certificate verification.
+    /// Falls back to `BLOCKDB_TLS_CA`, then `cert_path`.
+    pub ca_path: Option<String>,
+    /// When true, the server requires clients and Raft peers to present a valid
+    /// certificate signed by the trusted CA (mTLS), and outbound peer connections
+    /// present this node's own certificate and key.
+    pub require_client_cert: bool,
 }
 
 impl ClusterSecurity {
     /// Build from environment: `BLOCKDB_CLUSTER_SECRET`, `BLOCKDB_API_TOKEN`,
-    /// `BLOCKDB_TLS_CERT`/`BLOCKDB_TLS_KEY`, and `BLOCKDB_MASTER_KEY`.
+    /// `BLOCKDB_TLS_CERT`/`BLOCKDB_TLS_KEY`/`BLOCKDB_TLS_CA`/`BLOCKDB_TLS_REQUIRE_CLIENT_CERT`,
+    /// `BLOCKDB_MASTER_KEY`, `BLOCKDB_AUTH_ENABLED`, and `BLOCKDB_ADMIN_PASSWORD`.
     pub fn from_env() -> Self {
         fn non_empty(var: &str) -> Option<String> {
             std::env::var(var).ok().filter(|s| !s.is_empty())
         }
+        let require_client_cert = non_empty("BLOCKDB_TLS_REQUIRE_CLIENT_CERT")
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        let rbac_enabled = non_empty("BLOCKDB_AUTH_ENABLED")
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
         let tls = match (non_empty("BLOCKDB_TLS_CERT"), non_empty("BLOCKDB_TLS_KEY")) {
-            (Some(cert_path), Some(key_path)) => Some(TlsConfig { cert_path, key_path }),
+            (Some(cert_path), Some(key_path)) => Some(TlsConfig {
+                cert_path,
+                key_path,
+                ca_path: non_empty("BLOCKDB_TLS_CA"),
+                require_client_cert,
+            }),
             _ => None,
         };
         let master_key = non_empty("BLOCKDB_MASTER_KEY")
@@ -204,6 +237,8 @@ impl ClusterSecurity {
             api_token: non_empty("BLOCKDB_API_TOKEN"),
             tls,
             master_key,
+            rbac_enabled,
+            admin_password: non_empty("BLOCKDB_ADMIN_PASSWORD"),
         }
     }
 }
@@ -262,6 +297,8 @@ pub struct ClusterNode {
     audit: Option<Arc<crate::audit::AuditLog>>,
     /// Optional per-subject crypto-shredding keyring for GDPR consent records.
     keyring: Option<Arc<crate::gdpr::SubjectKeyring>>,
+    /// Optional Raft-replicated RBAC auth manager (`rbac_enabled: true`).
+    auth: Option<Arc<crate::auth::AuthManager>>,
 }
 
 impl ClusterNode {
@@ -284,6 +321,9 @@ impl ClusterNode {
     ) -> Result<Arc<Self>, BlockDBError> {
         let data_dir = std::path::PathBuf::from(storage_config.data_dir.clone());
         let storage = BlockDBHandle::new(storage_config)?;
+        let audit = crate::audit::AuditLog::open(&data_dir.join("audit"))
+            .map(Arc::new)
+            .ok();
         let keyring = match &security.master_key {
             Some(mk) => Some(Arc::new(crate::gdpr::SubjectKeyring::open(
                 &data_dir.join("gdpr"),
@@ -291,9 +331,27 @@ impl ClusterNode {
             )?)),
             None => None,
         };
+        let auth = if security.rbac_enabled {
+            let mut auth_cfg = crate::auth::AuthConfig::default();
+            if security.admin_password.is_some() {
+                auth_cfg.admin_users.clear();
+            }
+            let mut mgr = crate::auth::AuthManager::new_persistent(auth_cfg, &data_dir.join("auth"));
+            if let Some(a) = &audit {
+                mgr.attach_audit_log(a.clone());
+            }
+            if let Some(pw) = &security.admin_password {
+                mgr.ensure_admin("admin".to_string(), pw)
+                    .map_err(BlockDBError::AuthError)?;
+            }
+            Some(Arc::new(mgr))
+        } else {
+            None
+        };
         let state_machine = Arc::new(BlockDBStateMachine {
             db: storage.clone(),
             keyring: keyring.clone(),
+            auth: auth.clone(),
         });
 
         // When TLS is enabled on the cluster, configure outbound Raft RPCs and leader
@@ -333,10 +391,9 @@ impl ClusterNode {
             metrics: Arc::new(ClusterMetrics::default()),
             start_time: Instant::now(),
             http: crate::consensus::transport::build_cluster_http_client(tls_client_cfg),
-            audit: crate::audit::AuditLog::open(&data_dir.join("audit"))
-                .map(Arc::new)
-                .ok(),
+            audit,
             keyring,
+            auth,
         }))
     }
 
@@ -753,6 +810,9 @@ impl ClusterNode {
         if let Some(token) = &self.security.api_token {
             builder = builder.header(hyper::header::AUTHORIZATION, format!("Bearer {}", token));
         }
+        if let Some(secret) = &self.security.cluster_secret {
+            builder = builder.header(CLUSTER_AUTH_HEADER, secret);
+        }
         let req = builder
             .body(Full::new(Bytes::from(body)))
             .map_err(|e| BlockDBError::ApiError(e.to_string()))?;
@@ -798,6 +858,9 @@ impl ClusterNode {
         if let Some(token) = &self.security.api_token {
             builder = builder.header(hyper::header::AUTHORIZATION, format!("Bearer {}", token));
         }
+        if let Some(secret) = &self.security.cluster_secret {
+            builder = builder.header(CLUSTER_AUTH_HEADER, secret);
+        }
         let req = builder
             .body(Full::new(Bytes::new()))
             .map_err(|e| BlockDBError::ApiError(e.to_string()))?;
@@ -836,16 +899,22 @@ impl ClusterNode {
 
         self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
 
-        // Authenticate before doing any work. `/status`, `/health`, `/healthz`, `/readyz`
-        // and `/metrics` are left open so load balancers and scrapers can probe without a
-        // credential. Client data paths (`/kv`, `/consent/*`) require the API token.
+        // Authenticate before doing any work. `/status`, `/health`, `/healthz`, `/readyz`,
+        // `/metrics`, and `/auth/login` are open; client data paths (`/kv`, `/consent/*`)
+        // require either the static API token, an internal peer cluster secret, or a valid
+        // Raft-replicated RBAC Bearer token with the required permission.
         let is_client_path = path == "/kv" || path.starts_with("/kv/") || path.starts_with("/consent");
         let is_admin_path = path.starts_with("/cluster/");
+        let required_perm = match (&method, path.as_str()) {
+            (&Method::POST, "/consent/erase") => crate::auth::Permission::Admin,
+            (&Method::POST, _) => crate::auth::Permission::Write,
+            _ => crate::auth::Permission::Read,
+        };
         let auth = match (&method, path.as_str()) {
             (&Method::POST, "/raft/message") => self.check_cluster_auth(&req),
             // Cluster membership administration is gated by the inter-node secret.
             _ if is_admin_path => self.check_cluster_auth(&req),
-            _ if is_client_path => self.check_client_auth(&req),
+            _ if is_client_path => self.check_client_auth(&req, required_perm),
             _ => Ok(()),
         };
 
@@ -856,6 +925,10 @@ impl ClusterNode {
             }
             Ok(()) => match (&method, path.as_str()) {
                 (&Method::POST, "/raft/message") => self.handle_raft_message(req).await,
+                (&Method::POST, "/auth/login") => self.handle_auth_login(req).await,
+                (&Method::POST, "/auth/logout") => self.handle_auth_logout(req).await,
+                (&Method::POST, "/auth/users") => self.handle_auth_create_user(req).await,
+                (&Method::POST, "/auth/users/revoke") => self.handle_auth_revoke_user(req).await,
                 (&Method::POST, "/kv") => self.handle_kv_write(req).await,
                 (&Method::GET, "/kv") => self.handle_kv_read(&query).await,
                 (&Method::GET, "/kv/scan") => self.handle_scan(&query).await,
@@ -884,8 +957,14 @@ impl ClusterNode {
         };
 
         result.unwrap_or_else(|e| {
-            let status = match e {
-                BlockDBError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            let status = match &e {
+                BlockDBError::AuthError(
+                    crate::auth::AuthError::InsufficientPermissions { .. }
+                    | crate::auth::AuthError::PermissionDenied { .. },
+                ) => StatusCode::FORBIDDEN,
+                BlockDBError::AuthError(_) | BlockDBError::Unauthorized(_) => {
+                    StatusCode::UNAUTHORIZED
+                }
                 BlockDBError::DuplicateKey(_) => StatusCode::CONFLICT,
                 BlockDBError::InvalidData(_) => StatusCode::BAD_REQUEST,
                 BlockDBError::ConsensusError(_) => StatusCode::SERVICE_UNAVAILABLE,
@@ -920,25 +999,237 @@ impl ClusterNode {
         }
     }
 
-    /// Reject client KV requests that don't carry the `Authorization: Bearer` token.
-    fn check_client_auth(&self, req: &Request<Incoming>) -> Result<(), BlockDBError> {
-        let expected = match &self.security.api_token {
-            Some(t) => t,
-            None => return Ok(()),
-        };
+    /// Authenticate client KV/consent requests via static API token, internal peer cluster
+    /// secret (for follower-to-leader forwarding), or Raft-replicated RBAC Bearer token.
+    fn check_client_auth(
+        &self,
+        req: &Request<Incoming>,
+        required: crate::auth::Permission,
+    ) -> Result<(), BlockDBError> {
+        if self.security.api_token.is_none() && self.auth.is_none() {
+            return Ok(());
+        }
+        // Allow trusted internal peer forwarding authenticated with cluster_secret.
+        if let Some(secret) = &self.security.cluster_secret {
+            if let Some(presented) = req
+                .headers()
+                .get(CLUSTER_AUTH_HEADER)
+                .and_then(|v| v.to_str().ok())
+            {
+                if constant_time_eq(presented.as_bytes(), secret.as_bytes()) {
+                    return Ok(());
+                }
+            }
+        }
         let presented = req
             .headers()
             .get(hyper::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .unwrap_or("");
-        if constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
-            Ok(())
-        } else {
-            Err(BlockDBError::Unauthorized(
-                "invalid or missing API token".to_string(),
-            ))
+        if let Some(expected) = &self.security.api_token {
+            if constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
+                return Ok(());
+            }
         }
+        if let Some(auth) = &self.auth {
+            if presented.is_empty() {
+                return Err(BlockDBError::Unauthorized("missing bearer token".to_string()));
+            }
+            let ctx = auth
+                .authenticate_with_token(presented)
+                .map_err(BlockDBError::AuthError)?;
+            if !ctx.has_permission(&required) {
+                return Err(BlockDBError::AuthError(
+                    crate::auth::AuthError::InsufficientPermissions {
+                        user: ctx.user_id,
+                        required,
+                    },
+                ));
+            }
+            return Ok(());
+        }
+        Err(BlockDBError::Unauthorized(
+            "invalid or missing bearer token".to_string(),
+        ))
+    }
+
+    async fn replicate_auth_state(&self, auth: &crate::auth::AuthManager) -> Result<(), BlockDBError> {
+        if !self.raft.is_leader().await {
+            return Err(BlockDBError::ConsensusError(
+                "not leader: auth mutations must target the cluster leader".to_string(),
+            ));
+        }
+        let state_bytes = auth
+            .export_replicated_state()
+            .map_err(BlockDBError::AuthError)?;
+        self.raft
+            .propose_log_op(LogOperation::AuthSync { state_bytes })
+            .await
+    }
+
+    async fn handle_auth_login(&self, req: Request<Incoming>) -> Result<Response<RespBody>, BlockDBError> {
+        #[derive(Deserialize)]
+        struct LoginReq {
+            username: String,
+            password: String,
+        }
+        let auth = self
+            .auth
+            .as_ref()
+            .ok_or_else(|| BlockDBError::InvalidData("cluster RBAC is not enabled".to_string()))?;
+        if !self.raft.is_leader().await {
+            return Err(BlockDBError::ConsensusError(
+                "not leader: send /auth/login to the cluster leader".to_string(),
+            ));
+        }
+        let bytes = read_bounded_body(req, MAX_CLIENT_BODY_BYTES).await?;
+        let body: LoginReq = serde_json::from_slice(&bytes)
+            .map_err(|e| BlockDBError::InvalidData(format!("bad login request: {}", e)))?;
+        let auth_clone = auth.clone();
+        let username = body.username;
+        let password = body.password;
+        let ctx = tokio::task::spawn_blocking(move || auth_clone.authenticate(&username, &password))
+            .await
+            .map_err(|e| BlockDBError::ApiError(format!("auth task failed: {}", e)))?
+            .map_err(BlockDBError::AuthError)?;
+        self.replicate_auth_state(auth).await?;
+        Ok(json(
+            StatusCode::OK,
+            &serde_json::json!({
+                "success": true,
+                "token": ctx.session_id,
+                "user_id": ctx.user_id,
+                "expires_at": ctx.expires_at,
+            }),
+        ))
+    }
+
+    async fn handle_auth_logout(&self, req: Request<Incoming>) -> Result<Response<RespBody>, BlockDBError> {
+        let auth = self
+            .auth
+            .as_ref()
+            .ok_or_else(|| BlockDBError::InvalidData("cluster RBAC is not enabled".to_string()))?;
+        let token = req
+            .headers()
+            .get(hyper::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .ok_or_else(|| BlockDBError::Unauthorized("missing bearer token".to_string()))?;
+        auth.logout(token).map_err(BlockDBError::AuthError)?;
+        self.replicate_auth_state(auth).await?;
+        Ok(json(StatusCode::OK, &serde_json::json!({"success": true})))
+    }
+
+    async fn handle_auth_create_user(&self, req: Request<Incoming>) -> Result<Response<RespBody>, BlockDBError> {
+        #[derive(Deserialize)]
+        struct CreateUserReq {
+            username: String,
+            password: String,
+            permissions: Vec<String>,
+        }
+        let auth = self
+            .auth
+            .as_ref()
+            .ok_or_else(|| BlockDBError::InvalidData("cluster RBAC is not enabled".to_string()))?;
+        let token = req
+            .headers()
+            .get(hyper::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .ok_or_else(|| BlockDBError::Unauthorized("missing bearer token".to_string()))?;
+        let caller = auth
+            .authenticate_with_token(token)
+            .map_err(BlockDBError::AuthError)?;
+        if !caller.has_permission(&crate::auth::Permission::Admin) {
+            return Err(BlockDBError::AuthError(
+                crate::auth::AuthError::InsufficientPermissions {
+                    user: caller.user_id,
+                    required: crate::auth::Permission::Admin,
+                },
+            ));
+        }
+        if !self.raft.is_leader().await {
+            return Err(BlockDBError::ConsensusError(
+                "not leader: send /auth/users to the cluster leader".to_string(),
+            ));
+        }
+        let bytes = read_bounded_body(req, MAX_CLIENT_BODY_BYTES).await?;
+        let body: CreateUserReq = serde_json::from_slice(&bytes)
+            .map_err(|e| BlockDBError::InvalidData(format!("bad create-user request: {}", e)))?;
+        let mut perms = crate::auth::PermissionSet::new();
+        for p in &body.permissions {
+            match p.to_ascii_lowercase().as_str() {
+                "read" => perms.add_permission(crate::auth::Permission::Read),
+                "write" => perms.add_permission(crate::auth::Permission::Write),
+                "admin" => perms.add_permission(crate::auth::Permission::Admin),
+                other => {
+                    return Err(BlockDBError::InvalidData(format!(
+                        "unknown permission '{}'",
+                        other
+                    )))
+                }
+            }
+        }
+        let auth_clone = auth.clone();
+        let username = body.username.clone();
+        let password = body.password;
+        let created_by = caller.user_id;
+        tokio::task::spawn_blocking(move || {
+            auth_clone.create_user(username, &password, perms, Some(created_by), 0)
+        })
+        .await
+        .map_err(|e| BlockDBError::ApiError(format!("auth task failed: {}", e)))?
+        .map_err(BlockDBError::AuthError)?;
+        self.replicate_auth_state(auth).await?;
+        Ok(json(
+            StatusCode::CREATED,
+            &serde_json::json!({"success": true, "username": body.username}),
+        ))
+    }
+
+    async fn handle_auth_revoke_user(&self, req: Request<Incoming>) -> Result<Response<RespBody>, BlockDBError> {
+        #[derive(Deserialize)]
+        struct RevokeReq {
+            username: String,
+            reason: Option<String>,
+        }
+        let auth = self
+            .auth
+            .as_ref()
+            .ok_or_else(|| BlockDBError::InvalidData("cluster RBAC is not enabled".to_string()))?;
+        let token = req
+            .headers()
+            .get(hyper::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .ok_or_else(|| BlockDBError::Unauthorized("missing bearer token".to_string()))?;
+        let caller = auth
+            .authenticate_with_token(token)
+            .map_err(BlockDBError::AuthError)?;
+        if !caller.has_permission(&crate::auth::Permission::Admin) {
+            return Err(BlockDBError::AuthError(
+                crate::auth::AuthError::InsufficientPermissions {
+                    user: caller.user_id,
+                    required: crate::auth::Permission::Admin,
+                },
+            ));
+        }
+        if !self.raft.is_leader().await {
+            return Err(BlockDBError::ConsensusError(
+                "not leader: send /auth/users/revoke to the cluster leader".to_string(),
+            ));
+        }
+        let bytes = read_bounded_body(req, MAX_CLIENT_BODY_BYTES).await?;
+        let body: RevokeReq = serde_json::from_slice(&bytes)
+            .map_err(|e| BlockDBError::InvalidData(format!("bad revoke request: {}", e)))?;
+        auth.revoke_user(&body.username, &caller.user_id, body.reason)
+            .map_err(BlockDBError::AuthError)?;
+        self.replicate_auth_state(auth).await?;
+        Ok(json(
+            StatusCode::OK,
+            &serde_json::json!({"success": true, "revoked": body.username}),
+        ))
     }
 
     async fn handle_raft_message(&self, req: Request<Incoming>) -> Result<Response<RespBody>, BlockDBError> {
@@ -1200,22 +1491,21 @@ impl ClusterNode {
     }
 }
 
-/// Build a rustls `ClientConfig` for outbound inter-node HTTPS (Raft RPCs + leader
-/// forwarding). Trusts any CA specified via `BLOCKDB_TLS_CA` (falling back to the
-/// node's own `tls.cert_path` so self-signed cluster certs work out of the box).
-fn load_client_tls_config(
-    tls: &TlsConfig,
-) -> Result<tokio_rustls::rustls::ClientConfig, BlockDBError> {
+fn resolve_ca_path(tls: &TlsConfig) -> String {
+    tls.ca_path
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("BLOCKDB_TLS_CA").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| tls.cert_path.clone())
+}
+
+fn load_root_store(ca_path: &str) -> Result<tokio_rustls::rustls::RootCertStore, BlockDBError> {
     use rustls_pki_types::pem::PemObject;
     use rustls_pki_types::CertificateDer;
-    use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+    use tokio_rustls::rustls::RootCertStore;
 
     let mut roots = RootCertStore::empty();
-    let ca_path = std::env::var("BLOCKDB_TLS_CA")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| tls.cert_path.clone());
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&ca_path)
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(ca_path)
         .map_err(|e| BlockDBError::ApiError(format!("cannot open TLS CA/cert {}: {}", ca_path, e)))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| BlockDBError::ApiError(format!("bad TLS CA/cert PEM: {}", e)))?;
@@ -1226,22 +1516,57 @@ fn load_client_tls_config(
             ca_path
         )));
     }
+    Ok(roots)
+}
+
+/// Build a rustls `ClientConfig` for outbound inter-node HTTPS (Raft RPCs + leader
+/// forwarding). Trusts `tls.ca_path` / `BLOCKDB_TLS_CA` (falling back to `tls.cert_path`).
+/// When `tls.require_client_cert` is enabled, also presents this node's certificate and
+/// private key for mutual TLS (mTLS) authentication.
+fn load_client_tls_config(
+    tls: &TlsConfig,
+) -> Result<tokio_rustls::rustls::ClientConfig, BlockDBError> {
+    use rustls_pki_types::pem::PemObject;
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+    use tokio_rustls::rustls::ClientConfig;
+
+    let ca_path = resolve_ca_path(tls);
+    let roots = load_root_store(&ca_path)?;
 
     #[allow(deprecated)]
     let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
-    ClientConfig::builder_with_provider(provider)
+    let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| BlockDBError::ApiError(format!("TLS protocol config error: {}", e)))
-        .map(|b| b.with_root_certificates(roots).with_no_client_auth())
+        .map_err(|e| BlockDBError::ApiError(format!("TLS protocol config error: {}", e)))?
+        .with_root_certificates(roots);
+
+    if tls.require_client_cert {
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&tls.cert_path)
+            .map_err(|e| {
+                BlockDBError::ApiError(format!("cannot open mTLS client cert {}: {}", tls.cert_path, e))
+            })?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| BlockDBError::ApiError(format!("bad mTLS client cert PEM: {}", e)))?;
+        let key = PrivateKeyDer::from_pem_file(&tls.key_path).map_err(|e| {
+            BlockDBError::ApiError(format!("cannot load mTLS client key {}: {}", tls.key_path, e))
+        })?;
+        builder
+            .with_client_auth_cert(certs, key)
+            .map_err(|e| BlockDBError::ApiError(format!("invalid mTLS client cert/key: {}", e)))
+    } else {
+        Ok(builder.with_no_client_auth())
+    }
 }
 
 /// Load a rustls `ServerConfig` from PEM cert-chain and private-key files.
-/// Accepts PKCS#8, PKCS#1 (RSA), or SEC1 (EC) private keys.
+/// Accepts PKCS#8, PKCS#1 (RSA), or SEC1 (EC) private keys. When `tls.require_client_cert`
+/// is true, enforces mutual TLS (mTLS) against `tls.ca_path` / `BLOCKDB_TLS_CA`.
 fn load_server_tls_config(
     tls: &TlsConfig,
 ) -> Result<tokio_rustls::rustls::ServerConfig, BlockDBError> {
     use rustls_pki_types::pem::PemObject;
     use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+    use tokio_rustls::rustls::server::WebPkiClientVerifier;
     use tokio_rustls::rustls::ServerConfig;
 
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&tls.cert_path)
@@ -1263,12 +1588,24 @@ fn load_server_tls_config(
 
     #[allow(deprecated)]
     let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
-    ServerConfig::builder_with_provider(provider)
+    let base = ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
-        .map_err(|e| BlockDBError::ApiError(format!("TLS protocol config error: {}", e)))?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| BlockDBError::ApiError(format!("invalid TLS cert/key: {}", e)))
+        .map_err(|e| BlockDBError::ApiError(format!("TLS protocol config error: {}", e)))?;
+
+    if tls.require_client_cert {
+        let ca_path = resolve_ca_path(tls);
+        let roots = load_root_store(&ca_path)?;
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .map_err(|e| BlockDBError::ApiError(format!("mTLS client verifier error: {}", e)))?;
+        base.with_client_cert_verifier(verifier)
+            .with_single_cert(certs, key)
+            .map_err(|e| BlockDBError::ApiError(format!("invalid mTLS server cert/key: {}", e)))
+    } else {
+        base.with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| BlockDBError::ApiError(format!("invalid TLS cert/key: {}", e)))
+    }
 }
 
 /// Percent-encode everything but unreserved URL characters, so arbitrary key bytes

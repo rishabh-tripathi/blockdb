@@ -12,13 +12,20 @@
 
 use std::time::Duration;
 
-use hyper::client::HttpConnector;
-use hyper::{Body, Client, Request};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::Request;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
 use crate::consensus::{ConsensusMessage, NodeAddress, NodeId};
+
+/// Pooled HTTP/HTTPS client type shared by Raft transport and cluster leader forwarding.
+pub type ClusterHttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 
 /// Wire envelope: identifies the sender so the receiver knows where to reply.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,27 +62,32 @@ pub struct HttpRaftTransport {
     use_tls: bool,
     /// A single pooled HTTP/HTTPS client reused for every peer, so Raft RPCs ride on
     /// kept-alive connections instead of a fresh TCP+TLS handshake per heartbeat.
-    client: Client<HttpsConnector<HttpConnector>>,
+    client: ClusterHttpClient,
 }
 
 /// Build a pooled HTTP/HTTPS client. When `tls_config` is provided, uses it for HTTPS
 /// connections (allowing custom/self-signed cluster CAs); otherwise uses webpki roots.
 pub fn build_cluster_http_client(
     tls_config: Option<tokio_rustls::rustls::ClientConfig>,
-) -> Client<HttpsConnector<HttpConnector>> {
+) -> ClusterHttpClient {
     let connector = match tls_config {
         Some(cfg) => HttpsConnectorBuilder::new()
             .with_tls_config(cfg)
             .https_or_http()
             .enable_http1()
             .build(),
-        None => HttpsConnectorBuilder::new()
-            .with_webpki_roots()
-            .https_or_http()
-            .enable_http1()
-            .build(),
+        None => {
+            #[allow(deprecated)]
+            let provider = tokio_rustls::rustls::crypto::ring::default_provider();
+            HttpsConnectorBuilder::new()
+                .with_provider_and_webpki_roots(provider)
+                .expect("ring default provider with webpki roots")
+                .https_or_http()
+                .enable_http1()
+                .build()
+        }
     };
-    Client::builder()
+    Client::builder(TokioExecutor::new())
         .pool_idle_timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(8)
         .build(connector)
@@ -146,7 +158,7 @@ impl RaftTransport for HttpRaftTransport {
         if let Some(secret) = &self.cluster_secret {
             builder = builder.header(CLUSTER_AUTH_HEADER, secret);
         }
-        let req = match builder.body(Body::from(body)) {
+        let req = match builder.body(Full::new(Bytes::from(body))) {
             Ok(r) => r,
             Err(_) => return,
         };
@@ -155,11 +167,7 @@ impl RaftTransport for HttpRaftTransport {
         // Drain the response body so Hyper returns the TCP/TLS connection to the pool.
         match timeout(self.timeout, self.client.request(req)).await {
             Ok(Ok(resp)) => {
-                let _ = timeout(
-                    Duration::from_millis(200),
-                    hyper::body::to_bytes(resp.into_body()),
-                )
-                .await;
+                let _ = timeout(Duration::from_millis(200), resp.into_body().collect()).await;
             }
             Ok(Err(e)) => {
                 tracing::debug!(%uri, error = %e, "raft transport send failed");

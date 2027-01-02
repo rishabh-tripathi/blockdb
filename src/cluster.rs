@@ -19,14 +19,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use hyper::service::{make_service_fn, service_fn};
-use hyper::{Body, Client, Method, Request, Response, Server, StatusCode};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::consensus::log_entry::{LogEntry, LogOperation};
 use crate::consensus::raft::RaftNode;
-use crate::consensus::transport::{HttpRaftTransport, RaftEnvelope, CLUSTER_AUTH_HEADER};
+use crate::consensus::transport::{
+    ClusterHttpClient, HttpRaftTransport, RaftEnvelope, CLUSTER_AUTH_HEADER,
+};
 use crate::consensus::{ClusterConfig, ConsensusEngine, NodeAddress, NodeId, StateMachine};
 use crate::consent::{ConsentEvent, ConsentState, ConsentStatus, ConsentStore};
 use crate::error::BlockDBError;
@@ -211,22 +217,21 @@ const MAX_CLIENT_BODY_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 const MAX_RAFT_BODY_BYTES: usize = 64 * 1024 * 1024;   // 64 MiB
 const MAX_CONCURRENT_TLS_CONNS: usize = 256;
 
+type RespBody = Full<Bytes>;
+
 /// Read an HTTP body incrementally while enforcing `limit` bytes before buffering.
-async fn read_bounded_body(req: Request<Body>, limit: usize) -> Result<Vec<u8>, BlockDBError> {
-    use hyper::body::HttpBody;
-    let mut body = req.into_body();
-    let mut buf = Vec::new();
-    while let Some(chunk) = body.data().await {
-        let chunk = chunk.map_err(|e| BlockDBError::ApiError(format!("read body failed: {}", e)))?;
-        if buf.len().saturating_add(chunk.len()) > limit {
-            return Err(BlockDBError::InvalidData(format!(
-                "request body exceeds {} bytes",
-                limit
-            )));
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(buf)
+async fn read_bounded_body(req: Request<Incoming>, limit: usize) -> Result<Vec<u8>, BlockDBError> {
+    let collected = Limited::new(req.into_body(), limit)
+        .collect()
+        .await
+        .map_err(|e| {
+            if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
+                BlockDBError::InvalidData(format!("request body exceeds {} bytes", limit))
+            } else {
+                BlockDBError::ApiError(format!("read body failed: {}", e))
+            }
+        })?;
+    Ok(collected.to_bytes().to_vec())
 }
 
 /// Operational counters exposed on `/metrics`.
@@ -252,7 +257,7 @@ pub struct ClusterNode {
     metrics: Arc<ClusterMetrics>,
     start_time: Instant,
     /// Pooled HTTP/HTTPS client reused for leader-forwarding (reads and writes).
-    http: Client<hyper_rustls::HttpsConnector<hyper::client::HttpConnector>>,
+    http: ClusterHttpClient,
     /// Tamper-evident audit log for membership and other security events.
     audit: Option<Arc<crate::audit::AuditLog>>,
     /// Optional per-subject crypto-shredding keyring for GDPR consent records.
@@ -358,23 +363,39 @@ impl ClusterNode {
         let res = if let Some(tls) = self.security.tls.clone() {
             self.serve_tls(addr, tls, shutdown).await
         } else {
-            let node = self.clone();
-            let make_svc = make_service_fn(move |_conn| {
-                let node = node.clone();
-                async move {
-                    Ok::<_, Infallible>(service_fn(move |req| {
-                        let node = node.clone();
-                        async move { Ok::<_, Infallible>(node.handle(req).await) }
-                    }))
-                }
-            });
-
-            info!(node = %self.node_id.0, %addr, "cluster node listening (plaintext)");
-            Server::bind(&addr)
-                .serve(make_svc)
-                .with_graceful_shutdown(shutdown)
+            let listener = tokio::net::TcpListener::bind(addr)
                 .await
-                .map_err(|e| BlockDBError::ApiError(format!("cluster server error: {}", e)))
+                .map_err(|e| BlockDBError::ApiError(format!("cluster bind failed: {}", e)))?;
+            info!(node = %self.node_id.0, %addr, "cluster node listening (plaintext)");
+            tokio::pin!(shutdown);
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown => break,
+                    accepted = listener.accept() => {
+                        let (stream, _peer) = match accepted {
+                            Ok(pair) => pair,
+                            Err(e) => {
+                                warn!("cluster accept error: {}", e);
+                                continue;
+                            }
+                        };
+                        let node = self.clone();
+                        tokio::spawn(async move {
+                            let svc = service_fn(move |req| {
+                                let node = node.clone();
+                                async move { Ok::<_, Infallible>(node.handle(req).await) }
+                            });
+                            if let Err(e) = hyper::server::conn::http1::Builder::new()
+                                .serve_connection(TokioIo::new(stream), svc)
+                                .await
+                            {
+                                warn!("cluster connection error: {}", e);
+                            }
+                        });
+                    }
+                }
+            }
+            Ok(())
         };
 
         self.raft.stop().await;
@@ -442,8 +463,8 @@ impl ClusterNode {
                             let node = node.clone();
                             async move { Ok::<_, Infallible>(node.handle(req).await) }
                         });
-                        if let Err(e) = hyper::server::conn::Http::new()
-                            .serve_connection(tls_stream, svc)
+                        if let Err(e) = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(TokioIo::new(tls_stream), svc)
                             .await
                         {
                             warn!("cluster TLS connection error: {}", e);
@@ -733,7 +754,7 @@ impl ClusterNode {
             builder = builder.header(hyper::header::AUTHORIZATION, format!("Bearer {}", token));
         }
         let req = builder
-            .body(Body::from(body))
+            .body(Full::new(Bytes::from(body)))
             .map_err(|e| BlockDBError::ApiError(e.to_string()))?;
 
         let resp = tokio::time::timeout(self.forward_timeout, self.http.request(req))
@@ -742,11 +763,15 @@ impl ClusterNode {
             .map_err(|e| BlockDBError::ConsensusError(format!("forward to leader failed: {}", e)))?;
 
         if resp.status().is_success() {
+            let _ = resp.into_body().collect().await;
             Ok(())
         } else {
             let status = resp.status();
-            let bytes = hyper::body::to_bytes(resp.into_body())
+            let bytes = resp
+                .into_body()
+                .collect()
                 .await
+                .map(|c| c.to_bytes())
                 .unwrap_or_default();
             Err(BlockDBError::ConsensusError(format!(
                 "leader rejected write ({}): {}",
@@ -774,7 +799,7 @@ impl ClusterNode {
             builder = builder.header(hyper::header::AUTHORIZATION, format!("Bearer {}", token));
         }
         let req = builder
-            .body(Body::empty())
+            .body(Full::new(Bytes::new()))
             .map_err(|e| BlockDBError::ApiError(e.to_string()))?;
 
         let resp = tokio::time::timeout(self.forward_timeout, self.http.request(req))
@@ -791,9 +816,12 @@ impl ClusterNode {
                 status
             )));
         }
-        let bytes = hyper::body::to_bytes(resp.into_body())
+        let bytes = resp
+            .into_body()
+            .collect()
             .await
-            .map_err(|e| BlockDBError::ApiError(e.to_string()))?;
+            .map_err(|e| BlockDBError::ApiError(e.to_string()))?
+            .to_bytes();
         let read: KvReadResponse = serde_json::from_slice(&bytes)
             .map_err(|e| BlockDBError::InvalidData(format!("bad read response: {}", e)))?;
         Ok(read.value.map(|v| v.into_bytes()))
@@ -801,7 +829,7 @@ impl ClusterNode {
 
     // ---- HTTP handling ----
 
-    async fn handle(self: Arc<Self>, req: Request<Body>) -> Response<Body> {
+    async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Response<RespBody> {
         let method = req.method().clone();
         let path = req.uri().path().to_string();
         let query = req.uri().query().unwrap_or("").to_string();
@@ -873,7 +901,7 @@ impl ClusterNode {
     }
 
     /// Reject inter-node Raft RPCs that don't carry the shared cluster secret.
-    fn check_cluster_auth(&self, req: &Request<Body>) -> Result<(), BlockDBError> {
+    fn check_cluster_auth(&self, req: &Request<Incoming>) -> Result<(), BlockDBError> {
         let expected = match &self.security.cluster_secret {
             Some(s) => s,
             None => return Ok(()),
@@ -893,7 +921,7 @@ impl ClusterNode {
     }
 
     /// Reject client KV requests that don't carry the `Authorization: Bearer` token.
-    fn check_client_auth(&self, req: &Request<Body>) -> Result<(), BlockDBError> {
+    fn check_client_auth(&self, req: &Request<Incoming>) -> Result<(), BlockDBError> {
         let expected = match &self.security.api_token {
             Some(t) => t,
             None => return Ok(()),
@@ -913,7 +941,7 @@ impl ClusterNode {
         }
     }
 
-    async fn handle_raft_message(&self, req: Request<Body>) -> Result<Response<Body>, BlockDBError> {
+    async fn handle_raft_message(&self, req: Request<Incoming>) -> Result<Response<RespBody>, BlockDBError> {
         let bytes = read_bounded_body(req, MAX_RAFT_BODY_BYTES).await?;
         let envelope: RaftEnvelope = serde_json::from_slice(&bytes)
             .map_err(|e| BlockDBError::InvalidData(format!("bad raft envelope: {}", e)))?;
@@ -922,7 +950,7 @@ impl ClusterNode {
         Ok(json(StatusCode::OK, &serde_json::json!({"ok": true})))
     }
 
-    async fn handle_kv_write(&self, req: Request<Body>) -> Result<Response<Body>, BlockDBError> {
+    async fn handle_kv_write(&self, req: Request<Incoming>) -> Result<Response<RespBody>, BlockDBError> {
         let bytes = read_bounded_body(req, MAX_CLIENT_BODY_BYTES).await?;
         let write: KvWriteRequest = serde_json::from_slice(&bytes)
             .map_err(|e| BlockDBError::InvalidData(format!("bad write request: {}", e)))?;
@@ -941,7 +969,7 @@ impl ClusterNode {
         ))
     }
 
-    async fn handle_kv_read(&self, query: &str) -> Result<Response<Body>, BlockDBError> {
+    async fn handle_kv_read(&self, query: &str) -> Result<Response<RespBody>, BlockDBError> {
         let key = query
             .split('&')
             .find_map(|p| p.strip_prefix("key="))
@@ -967,7 +995,7 @@ impl ClusterNode {
         ))
     }
 
-    async fn handle_scan(&self, query: &str) -> Result<Response<Body>, BlockDBError> {
+    async fn handle_scan(&self, query: &str) -> Result<Response<RespBody>, BlockDBError> {
         let prefix = query_param(query, "prefix").unwrap_or_default();
         let limit = query_param(query, "limit")
             .and_then(|l| l.parse::<usize>().ok())
@@ -1002,9 +1030,9 @@ impl ClusterNode {
 
     async fn handle_consent_write(
         &self,
-        req: Request<Body>,
+        req: Request<Incoming>,
         grant: bool,
-    ) -> Result<Response<Body>, BlockDBError> {
+    ) -> Result<Response<RespBody>, BlockDBError> {
         let bytes = read_bounded_body(req, MAX_CLIENT_BODY_BYTES).await?;
         let r: ConsentWriteRequest = serde_json::from_slice(&bytes)
             .map_err(|e| BlockDBError::InvalidData(format!("bad consent request: {}", e)))?;
@@ -1025,7 +1053,7 @@ impl ClusterNode {
         }
     }
 
-    async fn handle_consent_status(&self, query: &str) -> Result<Response<Body>, BlockDBError> {
+    async fn handle_consent_status(&self, query: &str) -> Result<Response<RespBody>, BlockDBError> {
         let subject = query_param(query, "subject")
             .ok_or_else(|| BlockDBError::InvalidData("missing 'subject'".to_string()))?;
         let purpose = query_param(query, "purpose")
@@ -1034,7 +1062,7 @@ impl ClusterNode {
         Ok(json(StatusCode::OK, &serde_json::json!({"success": true, "state": state})))
     }
 
-    async fn handle_consent_history(&self, query: &str) -> Result<Response<Body>, BlockDBError> {
+    async fn handle_consent_history(&self, query: &str) -> Result<Response<RespBody>, BlockDBError> {
         let subject = query_param(query, "subject")
             .ok_or_else(|| BlockDBError::InvalidData("missing 'subject'".to_string()))?;
         let purpose = query_param(query, "purpose")
@@ -1043,14 +1071,14 @@ impl ClusterNode {
         Ok(json(StatusCode::OK, &serde_json::json!({"success": true, "events": events})))
     }
 
-    async fn handle_consent_list(&self, query: &str) -> Result<Response<Body>, BlockDBError> {
+    async fn handle_consent_list(&self, query: &str) -> Result<Response<RespBody>, BlockDBError> {
         let subject = query_param(query, "subject")
             .ok_or_else(|| BlockDBError::InvalidData("missing 'subject'".to_string()))?;
         let states = self.consent_list(&subject).await?;
         Ok(json(StatusCode::OK, &serde_json::json!({"success": true, "states": states})))
     }
 
-    async fn handle_add_node(&self, req: Request<Body>) -> Result<Response<Body>, BlockDBError> {
+    async fn handle_add_node(&self, req: Request<Incoming>) -> Result<Response<RespBody>, BlockDBError> {
         let bytes = read_bounded_body(req, MAX_CLIENT_BODY_BYTES).await?;
         let r: AddNodeRequest = serde_json::from_slice(&bytes)
             .map_err(|e| BlockDBError::InvalidData(format!("bad add-node request: {}", e)))?;
@@ -1058,7 +1086,7 @@ impl ClusterNode {
         Ok(json(StatusCode::OK, &serde_json::json!({"success": true, "added": r.node_id})))
     }
 
-    async fn handle_remove_node(&self, req: Request<Body>) -> Result<Response<Body>, BlockDBError> {
+    async fn handle_remove_node(&self, req: Request<Incoming>) -> Result<Response<RespBody>, BlockDBError> {
         let bytes = read_bounded_body(req, MAX_CLIENT_BODY_BYTES).await?;
         let r: RemoveNodeRequest = serde_json::from_slice(&bytes)
             .map_err(|e| BlockDBError::InvalidData(format!("bad remove-node request: {}", e)))?;
@@ -1066,14 +1094,14 @@ impl ClusterNode {
         Ok(json(StatusCode::OK, &serde_json::json!({"success": true, "removed": r.node_id})))
     }
 
-    async fn handle_consent_export(&self, query: &str) -> Result<Response<Body>, BlockDBError> {
+    async fn handle_consent_export(&self, query: &str) -> Result<Response<RespBody>, BlockDBError> {
         let subject = query_param(query, "subject")
             .ok_or_else(|| BlockDBError::InvalidData("missing 'subject'".to_string()))?;
         let export = self.consent_export(&subject).await?;
         Ok(json(StatusCode::OK, &serde_json::json!({"success": true, "export": export})))
     }
 
-    async fn handle_consent_erase(&self, req: Request<Body>) -> Result<Response<Body>, BlockDBError> {
+    async fn handle_consent_erase(&self, req: Request<Incoming>) -> Result<Response<RespBody>, BlockDBError> {
         #[derive(Deserialize)]
         struct EraseReq {
             subject_id: String,
@@ -1088,7 +1116,7 @@ impl ClusterNode {
         ))
     }
 
-    async fn handle_status(&self) -> Result<Response<Body>, BlockDBError> {
+    async fn handle_status(&self) -> Result<Response<RespBody>, BlockDBError> {
         let is_leader = self.raft.is_leader().await;
         let leader_id = self.raft.get_leader().await.map(|n| n.0);
         let cluster_size = self.raft.active_peers().await.len() + 1;
@@ -1106,7 +1134,7 @@ impl ClusterNode {
     /// Readiness probe (`/health` and `/readyz`). Reports ready when the local store
     /// passes its integrity check and the node currently knows a leader. For liveness
     /// (which must not kill pods during leader election), use `/healthz`.
-    async fn handle_health(&self) -> Result<Response<Body>, BlockDBError> {
+    async fn handle_health(&self) -> Result<Response<RespBody>, BlockDBError> {
         let integrity_ok = self.storage.verify_integrity().await.unwrap_or(false);
         let leader = self.raft.get_leader().await;
         let healthy = integrity_ok && leader.is_some();
@@ -1128,7 +1156,7 @@ impl ClusterNode {
     }
 
     /// Prometheus text-format metrics. Open (no auth) for scrapers.
-    async fn handle_metrics(&self) -> Response<Body> {
+    async fn handle_metrics(&self) -> Response<RespBody> {
         let m = &self.metrics;
         let is_leader = if self.raft.is_leader().await { 1 } else { 0 };
         let has_leader = if self.raft.get_leader().await.is_some() { 1 } else { 0 };
@@ -1167,8 +1195,8 @@ impl ClusterNode {
         Response::builder()
             .status(StatusCode::OK)
             .header("Content-Type", "text/plain; version=0.0.4")
-            .body(Body::from(out))
-            .unwrap_or_else(|_| Response::new(Body::empty()))
+            .body(Full::new(Bytes::from(out)))
+            .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
     }
 }
 
@@ -1178,7 +1206,8 @@ impl ClusterNode {
 fn load_client_tls_config(
     tls: &TlsConfig,
 ) -> Result<tokio_rustls::rustls::ClientConfig, BlockDBError> {
-    use std::io::BufReader;
+    use rustls_pki_types::pem::PemObject;
+    use rustls_pki_types::CertificateDer;
     use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
     let mut roots = RootCertStore::empty();
@@ -1186,12 +1215,11 @@ fn load_client_tls_config(
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| tls.cert_path.clone());
-    let ca_file = std::fs::File::open(&ca_path).map_err(|e| {
-        BlockDBError::ApiError(format!("cannot open TLS CA/cert {}: {}", ca_path, e))
-    })?;
-    let certs = rustls_pemfile::certs(&mut BufReader::new(ca_file))
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&ca_path)
+        .map_err(|e| BlockDBError::ApiError(format!("cannot open TLS CA/cert {}: {}", ca_path, e)))?
+        .collect::<Result<Vec<_>, _>>()
         .map_err(|e| BlockDBError::ApiError(format!("bad TLS CA/cert PEM: {}", e)))?;
-    let (added, _) = roots.add_parsable_certificates(&certs);
+    let (added, _) = roots.add_parsable_certificates(certs);
     if added == 0 {
         return Err(BlockDBError::ApiError(format!(
             "no valid CA certificates found in {}",
@@ -1199,10 +1227,12 @@ fn load_client_tls_config(
         )));
     }
 
-    Ok(ClientConfig::builder()
-        .with_safe_defaults()
-        .with_root_certificates(roots)
-        .with_no_client_auth())
+    #[allow(deprecated)]
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| BlockDBError::ApiError(format!("TLS protocol config error: {}", e)))
+        .map(|b| b.with_root_certificates(roots).with_no_client_auth())
 }
 
 /// Load a rustls `ServerConfig` from PEM cert-chain and private-key files.
@@ -1210,17 +1240,16 @@ fn load_client_tls_config(
 fn load_server_tls_config(
     tls: &TlsConfig,
 ) -> Result<tokio_rustls::rustls::ServerConfig, BlockDBError> {
-    use std::io::BufReader;
-    use tokio_rustls::rustls::{Certificate, PrivateKey, ServerConfig};
+    use rustls_pki_types::pem::PemObject;
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+    use tokio_rustls::rustls::ServerConfig;
 
-    let cert_file = std::fs::File::open(&tls.cert_path).map_err(|e| {
-        BlockDBError::ApiError(format!("cannot open TLS cert {}: {}", tls.cert_path, e))
-    })?;
-    let certs: Vec<Certificate> = rustls_pemfile::certs(&mut BufReader::new(cert_file))
-        .map_err(|e| BlockDBError::ApiError(format!("bad TLS cert PEM: {}", e)))?
-        .into_iter()
-        .map(Certificate)
-        .collect();
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&tls.cert_path)
+        .map_err(|e| {
+            BlockDBError::ApiError(format!("cannot open TLS cert {}: {}", tls.cert_path, e))
+        })?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| BlockDBError::ApiError(format!("bad TLS cert PEM: {}", e)))?;
     if certs.is_empty() {
         return Err(BlockDBError::ApiError(format!(
             "no certificates found in {}",
@@ -1228,25 +1257,15 @@ fn load_server_tls_config(
         )));
     }
 
-    let key_file = std::fs::File::open(&tls.key_path).map_err(|e| {
-        BlockDBError::ApiError(format!("cannot open TLS key {}: {}", tls.key_path, e))
+    let key = PrivateKeyDer::from_pem_file(&tls.key_path).map_err(|e| {
+        BlockDBError::ApiError(format!("cannot load TLS key {}: {}", tls.key_path, e))
     })?;
-    let mut key_reader = BufReader::new(key_file);
-    let key = rustls_pemfile::read_all(&mut key_reader)
-        .map_err(|e| BlockDBError::ApiError(format!("bad TLS key PEM: {}", e)))?
-        .into_iter()
-        .find_map(|item| match item {
-            rustls_pemfile::Item::PKCS8Key(k)
-            | rustls_pemfile::Item::RSAKey(k)
-            | rustls_pemfile::Item::ECKey(k) => Some(PrivateKey(k)),
-            _ => None,
-        })
-        .ok_or_else(|| {
-            BlockDBError::ApiError(format!("no private key found in {}", tls.key_path))
-        })?;
 
-    ServerConfig::builder()
-        .with_safe_defaults()
+    #[allow(deprecated)]
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| BlockDBError::ApiError(format!("TLS protocol config error: {}", e)))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| BlockDBError::ApiError(format!("invalid TLS cert/key: {}", e)))
@@ -1297,13 +1316,13 @@ fn urldecode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-fn json<T: Serialize>(status: StatusCode, body: &T) -> Response<Body> {
+fn json<T: Serialize>(status: StatusCode, body: &T) -> Response<RespBody> {
     let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
     Response::builder()
         .status(status)
         .header("Content-Type", "application/json")
-        .body(Body::from(payload))
-        .unwrap_or_else(|_| Response::new(Body::empty()))
+        .body(Full::new(Bytes::from(payload)))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
 }
 
 /// Build a `ClusterConfig` from this node's identity and a peer list.

@@ -4,11 +4,19 @@
 use blockdb::api::{ApiConfig, BlockDBServer};
 use blockdb::auth::{AuthConfig, PermissionSet};
 use blockdb::{AuthManager, BlockDBConfig, BlockDBHandle, Permission};
-use hyper::{Body, Client, Method, Request, StatusCode};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request, StatusCode};
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
 use std::sync::atomic::{AtomicU16, Ordering};
 use tempfile::TempDir;
 
 static NEXT_PORT: AtomicU16 = AtomicU16::new(19080);
+
+fn http_client() -> Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>> {
+    Client::builder(TokioExecutor::new()).build_http()
+}
 
 async fn start_server(auth_enabled: bool, require_auth_for_reads: bool) -> (u16, TempDir) {
     let temp_dir = TempDir::new().unwrap();
@@ -54,26 +62,26 @@ async fn start_server(auth_enabled: bool, require_auth_for_reads: bool) -> (u16,
 }
 
 async fn get(port: u16, path: &str) -> (StatusCode, serde_json::Value) {
-    let client = Client::new();
+    let client = http_client();
     let uri = format!("http://127.0.0.1:{}{}", port, path);
     let resp = client.get(uri.parse().unwrap()).await.unwrap();
     let status = resp.status();
-    let bytes = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
     (status, value)
 }
 
 async fn post(port: u16, path: &str, body: serde_json::Value, token: Option<&str>) -> (StatusCode, serde_json::Value) {
-    let client = Client::new();
+    let client = http_client();
     let uri = format!("http://127.0.0.1:{}{}", port, path);
     let mut builder = Request::builder().method(Method::POST).uri(uri).header("Content-Type", "application/json");
     if let Some(t) = token {
         builder = builder.header("Authorization", format!("Bearer {}", t));
     }
-    let req = builder.body(Body::from(body.to_string())).unwrap();
+    let req = builder.body(Full::new(Bytes::from(body.to_string()))).unwrap();
     let resp = client.request(req).await.unwrap();
     let status = resp.status();
-    let bytes = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
     (status, value)
 }
@@ -90,11 +98,11 @@ async fn test_health_endpoint() {
 #[tokio::test]
 async fn test_metrics_endpoint() {
     let (port, _dir) = start_server(false, false).await;
-    let client = Client::new();
+    let client = http_client();
     let uri = format!("http://127.0.0.1:{}/metrics", port);
     let resp = client.get(uri.parse().unwrap()).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let bytes = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let text = String::from_utf8_lossy(&bytes);
     assert!(text.contains("blockdb_requests_total"));
 }

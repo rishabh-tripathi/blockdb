@@ -5,8 +5,12 @@
 //! authenticated, and the server supports graceful shutdown.
 
 use base64::Engine;
-use hyper::service::{make_service_fn, service_fn};
-use hyper::{Body, Method, Request, Response, Server, StatusCode};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -15,13 +19,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::consent::{ConsentStatus, ConsentStore};
 use crate::{AuthManager, BlockDBError, BlockDBHandle, Permission};
 
 /// Maximum accepted request body size (16 MiB) to bound memory per request.
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+type RespBody = Full<Bytes>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiConfig {
@@ -206,24 +212,50 @@ impl BlockDBServer {
             .parse()
             .map_err(|e| BlockDBError::ApiError(format!("invalid bind address: {}", e)))?;
 
-        let state = self.state.clone();
-        let make_svc = make_service_fn(move |_conn| {
-            let state = state.clone();
-            async move {
-                Ok::<_, Infallible>(service_fn(move |req| {
-                    let state = state.clone();
-                    async move { Ok::<_, Infallible>(serve_one(state, req).await) }
-                }))
-            }
-        });
-
-        let server = Server::bind(&addr).serve(make_svc);
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|e| BlockDBError::ApiError(format!("bind failed: {}", e)))?;
+        let conn_limit = Arc::new(tokio::sync::Semaphore::new(
+            self.state.config.max_connections.max(1),
+        ));
         info!("BlockDB HTTP server listening on http://{}", addr);
 
-        server
-            .with_graceful_shutdown(shutdown)
-            .await
-            .map_err(|e| BlockDBError::ApiError(format!("server error: {}", e)))?;
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => break,
+                accepted = listener.accept() => {
+                    let (stream, _peer) = match accepted {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            warn!("HTTP accept error: {}", e);
+                            continue;
+                        }
+                    };
+                    let permit = match conn_limit.clone().try_acquire_owned() {
+                        Ok(p) => p,
+                        Err(_) => {
+                            warn!("HTTP connection limit reached; dropping connection");
+                            continue;
+                        }
+                    };
+                    let state = self.state.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let svc = service_fn(move |req| {
+                            let state = state.clone();
+                            async move { Ok::<_, Infallible>(serve_one(state, req).await) }
+                        });
+                        if let Err(e) = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), svc)
+                            .await
+                        {
+                            warn!("HTTP connection error: {}", e);
+                        }
+                    });
+                }
+            }
+        }
 
         info!("BlockDB HTTP server shut down cleanly");
         Ok(())
@@ -263,7 +295,7 @@ pub async fn shutdown_signal() {
 // ---------------------------------------------------------------------------
 
 /// Enforce the connection cap and per-request timeout around `handle_request`.
-async fn serve_one(state: Arc<AppState>, req: Request<Body>) -> Response<Body> {
+async fn serve_one(state: Arc<AppState>, req: Request<Incoming>) -> Response<RespBody> {
     // Shed load when at the concurrency cap instead of queueing unboundedly.
     let _permit = match state.conn_limiter.clone().try_acquire_owned() {
         Ok(p) => p,
@@ -291,7 +323,7 @@ async fn serve_one(state: Arc<AppState>, req: Request<Body>) -> Response<Body> {
     }
 }
 
-async fn handle_request(state: Arc<AppState>, req: Request<Body>) -> Response<Body> {
+async fn handle_request(state: Arc<AppState>, req: Request<Incoming>) -> Response<RespBody> {
     state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -328,8 +360,8 @@ async fn route(
     method: Method,
     path: &str,
     query: &str,
-    req: Request<Body>,
-) -> Result<Response<Body>, BlockDBError> {
+    req: Request<Incoming>,
+) -> Result<Response<RespBody>, BlockDBError> {
     match (&method, path) {
         (&Method::OPTIONS, _) => Ok(empty(StatusCode::NO_CONTENT)),
 
@@ -377,7 +409,7 @@ async fn route(
 // Handlers
 // ---------------------------------------------------------------------------
 
-async fn handle_health(state: &Arc<AppState>) -> Result<Response<Body>, BlockDBError> {
+async fn handle_health(state: &Arc<AppState>) -> Result<Response<RespBody>, BlockDBError> {
     let integrity_verified = state.db.verify_integrity().await.unwrap_or(false);
     let body = HealthResponse {
         status: if integrity_verified { "healthy" } else { "degraded" }.to_string(),
@@ -392,7 +424,7 @@ async fn handle_health(state: &Arc<AppState>) -> Result<Response<Body>, BlockDBE
     Ok(json(code, &body))
 }
 
-fn handle_stats(state: &Arc<AppState>) -> Response<Body> {
+fn handle_stats(state: &Arc<AppState>) -> Response<RespBody> {
     let m = &state.metrics;
     let body = serde_json::json!({
         "writes_total": m.writes_total.load(Ordering::Relaxed),
@@ -408,7 +440,7 @@ fn handle_stats(state: &Arc<AppState>) -> Response<Body> {
     json(StatusCode::OK, &body)
 }
 
-fn handle_metrics(state: &Arc<AppState>) -> Response<Body> {
+fn handle_metrics(state: &Arc<AppState>) -> Response<RespBody> {
     let m = &state.metrics;
     let mut out = String::new();
     let mut gauge = |name: &str, help: &str, value: u64| {
@@ -430,14 +462,14 @@ fn handle_metrics(state: &Arc<AppState>) -> Response<Body> {
     Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "text/plain; version=0.0.4")
-        .body(Body::from(out))
-        .unwrap_or_else(|_| Response::new(Body::empty()))
+        .body(Full::new(Bytes::from(out)))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
 }
 
 async fn handle_login(
     state: &Arc<AppState>,
-    req: Request<Body>,
-) -> Result<Response<Body>, BlockDBError> {
+    req: Request<Incoming>,
+) -> Result<Response<RespBody>, BlockDBError> {
     let body = read_body(req).await?;
     let request: LoginRequest = parse_json(&body)?;
 
@@ -484,8 +516,8 @@ async fn handle_login(
 
 async fn handle_logout(
     state: &Arc<AppState>,
-    req: Request<Body>,
-) -> Result<Response<Body>, BlockDBError> {
+    req: Request<Incoming>,
+) -> Result<Response<RespBody>, BlockDBError> {
     let token = bearer_token(&req)
         .ok_or(BlockDBError::AuthError(crate::auth::AuthError::InvalidCredentials))?;
     let auth_manager = state
@@ -499,8 +531,8 @@ async fn handle_logout(
 
 async fn handle_create_user(
     state: &Arc<AppState>,
-    req: Request<Body>,
-) -> Result<Response<Body>, BlockDBError> {
+    req: Request<Incoming>,
+) -> Result<Response<RespBody>, BlockDBError> {
     let token = bearer_token(&req);
     let body = read_body(req).await?;
     let request: CreateUserRequest = parse_json(&body)?;
@@ -552,8 +584,8 @@ async fn handle_create_user(
 
 async fn handle_write(
     state: &Arc<AppState>,
-    req: Request<Body>,
-) -> Result<Response<Body>, BlockDBError> {
+    req: Request<Incoming>,
+) -> Result<Response<RespBody>, BlockDBError> {
     let token = bearer_token(&req);
     let body = read_body(req).await?;
     let request: WriteRequest = parse_json(&body)?;
@@ -580,9 +612,9 @@ async fn handle_write(
 
 async fn handle_read(
     state: &Arc<AppState>,
-    req: Request<Body>,
+    req: Request<Incoming>,
     query: &str,
-) -> Result<Response<Body>, BlockDBError> {
+) -> Result<Response<RespBody>, BlockDBError> {
     let token = bearer_token(&req);
     if state.config.auth_enabled && state.config.require_auth_for_reads {
         authenticate(state, token.as_deref(), Permission::Read).await?;
@@ -625,9 +657,9 @@ async fn handle_read(
 
 async fn handle_consent(
     state: &Arc<AppState>,
-    req: Request<Body>,
+    req: Request<Incoming>,
     status: ConsentStatus,
-) -> Result<Response<Body>, BlockDBError> {
+) -> Result<Response<RespBody>, BlockDBError> {
     let token = bearer_token(&req);
     let body = read_body(req).await?;
     let request: ConsentRequest = parse_json(&body)?;
@@ -660,9 +692,9 @@ async fn handle_consent(
 
 async fn handle_consent_status(
     state: &Arc<AppState>,
-    req: Request<Body>,
+    req: Request<Incoming>,
     query: &str,
-) -> Result<Response<Body>, BlockDBError> {
+) -> Result<Response<RespBody>, BlockDBError> {
     if state.config.auth_enabled && state.config.require_auth_for_reads {
         let token = bearer_token(&req);
         authenticate(state, token.as_deref(), Permission::Read).await?;
@@ -677,9 +709,9 @@ async fn handle_consent_status(
 
 async fn handle_consent_history(
     state: &Arc<AppState>,
-    req: Request<Body>,
+    req: Request<Incoming>,
     query: &str,
-) -> Result<Response<Body>, BlockDBError> {
+) -> Result<Response<RespBody>, BlockDBError> {
     if state.config.auth_enabled && state.config.require_auth_for_reads {
         let token = bearer_token(&req);
         authenticate(state, token.as_deref(), Permission::Read).await?;
@@ -694,9 +726,9 @@ async fn handle_consent_history(
 
 async fn handle_consent_subject(
     state: &Arc<AppState>,
-    req: Request<Body>,
+    req: Request<Incoming>,
     query: &str,
-) -> Result<Response<Body>, BlockDBError> {
+) -> Result<Response<RespBody>, BlockDBError> {
     if state.config.auth_enabled && state.config.require_auth_for_reads {
         let token = bearer_token(&req);
         authenticate(state, token.as_deref(), Permission::Read).await?;
@@ -710,8 +742,8 @@ async fn handle_consent_subject(
 
 async fn handle_consent_erase(
     state: &Arc<AppState>,
-    req: Request<Body>,
-) -> Result<Response<Body>, BlockDBError> {
+    req: Request<Incoming>,
+) -> Result<Response<RespBody>, BlockDBError> {
     let token = bearer_token(&req);
     let body = read_body(req).await?;
     if state.config.auth_enabled {
@@ -782,7 +814,7 @@ async fn authenticate(
 // HTTP helpers
 // ---------------------------------------------------------------------------
 
-fn bearer_token(req: &Request<Body>) -> Option<String> {
+fn bearer_token(req: &Request<Incoming>) -> Option<String> {
     req.headers()
         .get("Authorization")
         .and_then(|v| v.to_str().ok())
@@ -792,21 +824,21 @@ fn bearer_token(req: &Request<Body>) -> Option<String> {
 
 /// Read an HTTP body incrementally while enforcing `MAX_BODY_BYTES` before buffering
 /// the whole payload (prevents unbounded memory DoS).
-async fn read_body(req: Request<Body>) -> Result<Vec<u8>, BlockDBError> {
-    use hyper::body::HttpBody;
-    let mut body = req.into_body();
-    let mut buf = Vec::new();
-    while let Some(chunk) = body.data().await {
-        let chunk = chunk.map_err(|e| BlockDBError::ApiError(format!("failed to read body: {}", e)))?;
-        if buf.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
-            return Err(BlockDBError::InvalidData(format!(
-                "request body exceeds {} bytes",
-                MAX_BODY_BYTES
-            )));
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(buf)
+async fn read_body(req: Request<Incoming>) -> Result<Vec<u8>, BlockDBError> {
+    let collected = Limited::new(req.into_body(), MAX_BODY_BYTES)
+        .collect()
+        .await
+        .map_err(|e| {
+            if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
+                BlockDBError::InvalidData(format!(
+                    "request body exceeds {} bytes",
+                    MAX_BODY_BYTES
+                ))
+            } else {
+                BlockDBError::ApiError(format!("failed to read body: {}", e))
+            }
+        })?;
+    Ok(collected.to_bytes().to_vec())
 }
 
 fn parse_json<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, BlockDBError> {
@@ -885,28 +917,28 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
-fn json<T: Serialize>(status: StatusCode, body: &T) -> Response<Body> {
+fn json<T: Serialize>(status: StatusCode, body: &T) -> Response<RespBody> {
     let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
     Response::builder()
         .status(status)
         .header("Content-Type", "application/json")
-        .body(Body::from(payload))
+        .body(Full::new(Bytes::from(payload)))
         // Never panic while building a response to a live request.
-        .unwrap_or_else(|_| Response::new(Body::from(payload_fallback())))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(payload_fallback()))))
 }
 
 fn payload_fallback() -> &'static [u8] {
     b"{\"success\":false,\"error\":\"response build failed\"}"
 }
 
-fn empty(status: StatusCode) -> Response<Body> {
+fn empty(status: StatusCode) -> Response<RespBody> {
     Response::builder()
         .status(status)
-        .body(Body::empty())
-        .unwrap_or_else(|_| Response::new(Body::empty()))
+        .body(Full::new(Bytes::new()))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
 }
 
-fn error_status(status: StatusCode, message: &str) -> Response<Body> {
+fn error_status(status: StatusCode, message: &str) -> Response<RespBody> {
     json(
         status,
         &ErrorResponse {
@@ -916,7 +948,7 @@ fn error_status(status: StatusCode, message: &str) -> Response<Body> {
     )
 }
 
-fn error_response(err: &BlockDBError) -> Response<Body> {
+fn error_response(err: &BlockDBError) -> Response<RespBody> {
     let status = match err {
         BlockDBError::AuthError(
             crate::auth::AuthError::InsufficientPermissions { .. }

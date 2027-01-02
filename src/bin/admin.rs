@@ -13,8 +13,16 @@
 use std::path::PathBuf;
 
 use blockdb::backup;
+use bytes::Bytes;
 use clap::{Parser, Subcommand};
-use hyper::{Body, Client, Method, Request};
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request};
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
+
+fn http_client() -> Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>> {
+    Client::builder(TokioExecutor::new()).build_http()
+}
 
 #[derive(Parser)]
 #[command(author, version, about = "BlockDB cluster admin tool", long_about = None)]
@@ -89,10 +97,10 @@ async fn post_json(
         .uri(&uri)
         .header("content-type", "application/json")
         .header("x-cluster-auth", secret)
-        .body(Body::from(serde_json::to_vec(&body)?))?;
-    let resp = Client::new().request(req).await?;
+        .body(Full::new(Bytes::from(serde_json::to_vec(&body)?)))?;
+    let resp = http_client().request(req).await?;
     let status = resp.status();
-    let bytes = hyper::body::to_bytes(resp.into_body()).await?;
+    let bytes = resp.into_body().collect().await?.to_bytes();
     let text = String::from_utf8_lossy(&bytes);
     if status.is_success() {
         println!("{}", text);
@@ -104,9 +112,9 @@ async fn post_json(
 
 async fn get(addr: &str, path: &str) -> Result<String, Box<dyn std::error::Error>> {
     let uri = format!("{}{}", addr.trim_end_matches('/'), path);
-    let resp = Client::new().get(uri.parse()?).await?;
+    let resp = http_client().get(uri.parse()?).await?;
     let status = resp.status();
-    let bytes = hyper::body::to_bytes(resp.into_body()).await?;
+    let bytes = resp.into_body().collect().await?.to_bytes();
     let text = String::from_utf8_lossy(&bytes).to_string();
     if status.is_success() {
         Ok(text)

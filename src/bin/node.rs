@@ -59,6 +59,15 @@ struct Args {
     /// Path to the PEM private key matching --tls-cert.
     #[arg(long, env = "BLOCKDB_TLS_KEY")]
     tls_key: Option<String>,
+
+    /// Optional PEM CA bundle for outbound peer TLS and inbound mTLS verification.
+    #[arg(long, env = "BLOCKDB_TLS_CA")]
+    tls_ca: Option<String>,
+
+    /// Require mutual TLS (mTLS) client certificates on inbound connections and
+    /// present this node's certificate on outbound peer Raft RPCs.
+    #[arg(long, env = "BLOCKDB_TLS_REQUIRE_CLIENT_CERT", default_value_t = false)]
+    tls_require_client_cert: bool,
 }
 
 fn parse_peers(spec: &str) -> Result<Vec<(String, String, u16)>, String> {
@@ -117,7 +126,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.tls_cert.filter(|s| !s.is_empty()),
         args.tls_key.filter(|s| !s.is_empty()),
     ) {
-        (Some(cert_path), Some(key_path)) => Some(blockdb::cluster::TlsConfig { cert_path, key_path }),
+        (Some(cert_path), Some(key_path)) => Some(blockdb::cluster::TlsConfig {
+            cert_path,
+            key_path,
+            ca_path: args.tls_ca.filter(|s| !s.is_empty()),
+            require_client_cert: args.tls_require_client_cert,
+        }),
         (None, None) => None,
         _ => {
             return Err("both --tls-cert and --tls-key must be provided together".into());
@@ -127,11 +141,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(raw) => Some(blockdb::gdpr::MasterKey::from_base64(&raw)?),
         None => None,
     };
+    let rbac_enabled = std::env::var("BLOCKDB_AUTH_ENABLED")
+        .ok()
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let admin_password = std::env::var("BLOCKDB_ADMIN_PASSWORD")
+        .ok()
+        .filter(|s| !s.is_empty());
     let security = ClusterSecurity {
         cluster_secret: args.cluster_secret.filter(|s| !s.is_empty()),
         api_token: args.api_token.filter(|s| !s.is_empty()),
         tls,
         master_key,
+        rbac_enabled,
+        admin_password,
     };
     if security.cluster_secret.is_none() {
         tracing::warn!("no --cluster-secret set: /raft/message is UNAUTHENTICATED");

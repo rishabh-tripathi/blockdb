@@ -1,0 +1,101 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: blockdb-cluster-alerts
+  namespace: blockdb
+  labels:
+    app.kubernetes.io/name: blockdb
+    role: alert-rules
+spec:
+  groups:
+    - name: blockdb.consensus
+      interval: 15s
+      rules:
+        - alert: BlockDBClusterNoLeader
+          expr: sum(blockdb_cluster_is_leader) == 0
+          for: 30s
+          labels:
+            severity: critical
+          annotations:
+            summary: "BlockDB cluster has no elected Raft leader"
+            description: "Zero nodes report blockdb_cluster_is_leader == 1 for >30s. Writes and linearizable reads are unavailable."
+
+        - alert: BlockDBClusterSplitBrain
+          expr: sum(blockdb_cluster_is_leader) > 1
+          for: 15s
+          labels:
+            severity: critical
+          annotations:
+            summary: "Multiple BlockDB nodes claim Raft leadership"
+            description: "{{ $value }} nodes report blockdb_cluster_is_leader == 1 simultaneously. Investigate network partitions or clock stalls immediately."
+
+        - alert: BlockDBNodeLostLeaderView
+          expr: blockdb_cluster_has_leader == 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "BlockDB node {{ $labels.instance }} does not know the current leader"
+            description: "Node {{ $labels.instance }} has reported blockdb_cluster_has_leader == 0 for over 1 minute."
+
+        - alert: BlockDBFrequentLeaderChanges
+          expr: changes(blockdb_cluster_is_leader[15m]) >= 4
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Frequent Raft leader elections on {{ $labels.instance }}"
+            description: "Leadership state changed {{ $value }} times in the last 15 minutes. Check network latency, disk fsync stalls, or CPU throttling."
+
+        - alert: BlockDBQuorumAtRisk
+          expr: count(up{job=~".*blockdb.*"} == 1) <= (max(blockdb_cluster_size) / 2)
+          for: 30s
+          labels:
+            severity: critical
+          annotations:
+            summary: "BlockDB cluster has lost or is at risk of losing Raft quorum"
+            description: "Only {{ $value }} nodes are up out of configured cluster size."
+
+    - name: blockdb.workload
+      interval: 15s
+      rules:
+        - alert: BlockDBHighWriteErrorRate
+          expr: |
+            (
+              sum(rate(blockdb_cluster_write_errors_total[5m]))
+              /
+              clamp_min(sum(rate(blockdb_cluster_kv_writes_total[5m])), 0.001)
+            ) > 0.05
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "BlockDB write error rate exceeds 5%"
+            description: "Write error ratio is {{ $value | humanizePercentage }} over the last 5 minutes."
+
+        - alert: BlockDBAuthFailureSpike
+          expr: sum(rate(blockdb_cluster_auth_failures_total[5m])) > 5
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Elevated authentication failures on BlockDB cluster"
+            description: "Cluster is rejecting {{ $value | humanize }} unauthenticated/unauthorized requests per second."
+
+        - alert: BlockDBNodeDown
+          expr: up{job=~".*blockdb.*"} == 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "BlockDB node {{ $labels.instance }} is unreachable"
+            description: "Prometheus cannot scrape /metrics from {{ $labels.instance }} for >1 minute."
+
+        - alert: BlockDBNodeRestarted
+          expr: resets(blockdb_cluster_uptime_seconds[15m]) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "BlockDB node {{ $labels.instance }} restarted"
+            description: "Node uptime counter reset in the last 15 minutes."

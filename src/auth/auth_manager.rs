@@ -217,6 +217,85 @@ impl AuthManager {
         }
     }
 
+    /// Serialize the full cluster-replicated auth state (identities, permissions,
+    /// audit operations, and active sessions) for Raft `LogOperation::AuthSync`.
+    pub fn export_replicated_state(&self) -> Result<Vec<u8>, AuthError> {
+        #[derive(Serialize)]
+        struct ReplicatedAuthState<'a> {
+            identity_chain: &'a IdentityChain,
+            user_permissions: &'a HashMap<UserId, PermissionSet>,
+            permission_operations: &'a Vec<PermissionOperation>,
+            active_sessions: &'a HashMap<SessionId, AuthContext>,
+        }
+        let identity_chain = self.identity_chain.read().unwrap();
+        let user_permissions = self.user_permissions.read().unwrap();
+        let permission_operations = self.permission_operations.read().unwrap();
+        let active_sessions = self.active_sessions.read().unwrap();
+        let state = ReplicatedAuthState {
+            identity_chain: &identity_chain,
+            user_permissions: &user_permissions,
+            permission_operations: &permission_operations,
+            active_sessions: &active_sessions,
+        };
+        bincode::serialize(&state)
+            .map_err(|e| AuthError::CryptographicError(format!("auth state serialize failed: {}", e)))
+    }
+
+    /// Apply a replicated auth state snapshot received from the Raft log and persist
+    /// durable identities + permissions to disk.
+    pub fn apply_replicated_state(&self, bytes: &[u8]) -> Result<(), AuthError> {
+        #[derive(Deserialize)]
+        struct ReplicatedAuthStateOwned {
+            identity_chain: IdentityChain,
+            user_permissions: HashMap<UserId, PermissionSet>,
+            permission_operations: Vec<PermissionOperation>,
+            active_sessions: HashMap<SessionId, AuthContext>,
+        }
+        let state: ReplicatedAuthStateOwned = bincode::deserialize(bytes)
+            .map_err(|e| AuthError::CryptographicError(format!("auth state deserialize failed: {}", e)))?;
+        {
+            *self.identity_chain.write().unwrap() = state.identity_chain;
+            *self.user_permissions.write().unwrap() = state.user_permissions;
+            *self.permission_operations.write().unwrap() = state.permission_operations;
+            *self.active_sessions.write().unwrap() = state.active_sessions;
+        }
+        self.persist();
+        Ok(())
+    }
+
+    /// Revoke a user identity and immediately invalidate all of their active sessions.
+    pub fn revoke_user(
+        &self,
+        user_id: &str,
+        revoked_by: &str,
+        reason: Option<String>,
+    ) -> Result<(), AuthError> {
+        {
+            let mut chain = self.identity_chain.write().unwrap();
+            let identity = chain
+                .find_identity_mut(user_id)
+                .ok_or_else(|| AuthError::UserNotFound(user_id.to_string()))?;
+            identity.revoke(
+                revoked_by.to_string(),
+                reason.unwrap_or_else(|| "revoked by admin".to_string()),
+                0,
+            );
+        }
+        {
+            let mut sessions = self.active_sessions.write().unwrap();
+            sessions.retain(|_, ctx| ctx.user_id != user_id);
+        }
+        self.audit(
+            "auth.user_revoked",
+            Some(revoked_by),
+            Some(user_id),
+            crate::audit::Outcome::Success,
+            Some("user revoked and sessions invalidated"),
+        );
+        self.persist();
+        Ok(())
+    }
+
     pub fn is_enabled(&self) -> bool {
         self.config.enabled
     }

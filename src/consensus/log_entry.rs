@@ -42,6 +42,8 @@ pub enum LogOperation {
     /// Cluster-wide GDPR crypto-shredding key distribution & erasure
     GdprPutKey { subject: String, nonce: [u8; 12], wrapped_key: Vec<u8> },
     GdprEraseSubject { subject: String },
+    /// Cluster-wide RBAC/Auth state replication (identities, permissions, sessions)
+    AuthSync { state_bytes: Vec<u8> },
     /// No-op for heartbeats
     NoOp,
 }

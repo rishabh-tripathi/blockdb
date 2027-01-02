@@ -28,9 +28,13 @@ RUN mkdir -p src/bin benches && \
 
 # Copy the real source code and build the application. `benches/` is copied so the
 # manifest's declared bench target resolves during parsing (it is not compiled here).
+# Invalidate the stub crate fingerprints and refresh mtimes so Cargo always recompiles
+# the real library and binaries (COPY preserves older host/git timestamps).
 COPY src ./src
 COPY benches ./benches
-RUN cargo build --release --bin blockdb-server --bin blockdb-cli --bin blockdb-node
+RUN rm -rf target/release/.fingerprint/blockdb-* target/release/deps/*blockdb* target/release/blockdb-* && \
+    touch src/lib.rs src/bin/*.rs && \
+    cargo build --release --bin blockdb-server --bin blockdb-cli --bin blockdb-node
 
 # Stage 2: Runtime environment
 FROM debian:bookworm-slim
